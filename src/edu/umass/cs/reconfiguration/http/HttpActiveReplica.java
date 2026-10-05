@@ -944,6 +944,19 @@ public class HttpActiveReplica {
                         String serviceNameFromPath = parts[4];
                         XdnGetReplicaInfoRequest xdnGetReplicaInfoRequest =
                                 new XdnGetReplicaInfoRequest(serviceNameFromPath);
+                        // ?latencyWindowMs=N: how far back the latency section looks
+                        List<String> latencyWindow = new QueryStringDecoder(this.request.uri())
+                                .parameters().get("latencyWindowMs");
+                        if (latencyWindow != null && !latencyWindow.isEmpty()) {
+                            try {
+                                xdnGetReplicaInfoRequest.setLatencyWindowMs(
+                                        Math.max(1, Long.parseLong(latencyWindow.get(0))));
+                            } catch (NumberFormatException e) {
+                                HttpActiveReplicaHandler.sendBadRequestResponse(
+                                        "latencyWindowMs must be a number", ctx);
+                                return;
+                            }
+                        }
                         handleCoordinatorRequest(xdnGetReplicaInfoRequest, ctx);
                         return;
                     }

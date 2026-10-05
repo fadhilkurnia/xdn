@@ -332,6 +332,14 @@ public class XdnReplicaCoordinator<NodeIDType> extends AbstractReplicaCoordinato
     xdnGigapaxosApp.cacheRequest(gpRequest.getRequest());
     long endReqCacheTimeNs = System.nanoTime();
 
+    // Cluster-mode services keep a window of recent request latencies for coordination
+    // inference. Requests answered above (control endpoints, relocation proxying) never get
+    // here, so the window holds only requests the local member served.
+    XdnLatencyWindow latencyWindow =
+        coordinator == this.statefulClusterCoordinator
+            ? this.clusterLatencyWindows.computeIfAbsent(serviceName, k -> new XdnLatencyWindow())
+            : null;
+
     // prepare updated callback that logs the elapsed time
     ReplicableClientRequest finalGpRequest = gpRequest;
     long preCoordTimeNs = System.nanoTime();
@@ -383,6 +391,11 @@ public class XdnReplicaCoordinator<NodeIDType> extends AbstractReplicaCoordinato
                   profilerSumCache.get() / 1000.0 / n,
                   profilerSumCallback.get() / 1000.0 / n);
             }
+          }
+
+          if (latencyWindow != null) {
+            recordClusterLatency(
+                latencyWindow, finalGpRequest.getRequest(), endTimeNs - startCoordinationTimeNs);
           }
 
           callback.executed(response, handled);
@@ -684,6 +697,31 @@ public class XdnReplicaCoordinator<NodeIDType> extends AbstractReplicaCoordinato
     }
   }
 
+  /** Recent request latencies of the cluster-mode services this node serves, by service name. */
+  private final Map<String, XdnLatencyWindow> clusterLatencyWindows = new ConcurrentHashMap<>();
+
+  /** Adds the just-completed request (each request of a batch) to the service's latency window. */
+  private static void recordClusterLatency(
+      XdnLatencyWindow window, Request request, long latencyNs) {
+    XdnHttpRequest[] requests =
+        (request instanceof XdnHttpRequestBatch batch)
+            ? batch.getRequests()
+            : (request instanceof XdnHttpRequest single) ? new XdnHttpRequest[] {single} : null;
+    if (requests == null) return;
+    for (XdnHttpRequest r : requests) {
+      HttpResponse response = r.getHttpResponse();
+      if (response == null || response.status().code() >= 500) {
+        continue; // a failure is not a measurement of how long the service takes
+      }
+      Set<RequestBehaviorType> behaviors = r.getBehaviors();
+      boolean isWrite =
+          behaviors != null
+              && (behaviors.contains(RequestBehaviorType.WRITE_ONLY)
+                  || behaviors.contains(RequestBehaviorType.READ_MODIFY_WRITE));
+      window.record(isWrite, latencyNs);
+    }
+  }
+
   private static final Pattern PERTURB_PATH =
       Pattern.compile("/api/v2/services/[^/]+/replica/perturb/?");
 
@@ -970,6 +1008,10 @@ public class XdnReplicaCoordinator<NodeIDType> extends AbstractReplicaCoordinato
     if (coordinator instanceof StatefulClusterReplicaCoordinator<NodeIDType>
         && this.xdnGigapaxosApp != null) {
       request.setBandwidth(this.xdnGigapaxosApp.getBandwidthSnapshot(serviceName));
+      request.setLatency(
+          this.clusterLatencyWindows
+              .computeIfAbsent(serviceName, k -> new XdnLatencyWindow())
+              .snapshot(request.getLatencyWindowMs()));
     }
     request.setResponse(
         this.myNodeID, protocolName, requestedConsistency, offeredConsistency, roleName);
