@@ -27,6 +27,7 @@ import edu.umass.cs.reconfiguration.reconfigurationpackets.ReplicableClientReque
 import edu.umass.cs.reconfiguration.reconfigurationpackets.SetCoordinatorNodeRequest;
 import edu.umass.cs.reconfiguration.reconfigurationutils.RequestParseException;
 import edu.umass.cs.sequential.AwReplicaCoordinator;
+import edu.umass.cs.utils.Config;
 import edu.umass.cs.xdn.cluster.StatefulClusterReplicaCoordinator;
 import edu.umass.cs.xdn.interfaces.behavior.RequestBehaviorType;
 import edu.umass.cs.xdn.request.XdnGetReplicaInfoRequest;
@@ -43,10 +44,12 @@ import io.netty.handler.codec.http.*;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import java.util.regex.Pattern;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -593,6 +596,11 @@ public class XdnReplicaCoordinator<NodeIDType> extends AbstractReplicaCoordinato
       if (r.getHttpRequest().headers().contains(XdnGigapaxosApp.CLUSTER_HANDOFF_HEADER)) {
         handleClusterHandoffRequest(serviceName, r);
         handledAny = true;
+      } else if (isPerturbRequest(r)) {
+        // Answered by THIS node even when it does not host the member: proxying it onward
+        // would perturb a different replica than the caller addressed.
+        handleClusterPerturbRequest(serviceName, r);
+        handledAny = true;
       } else {
         pending.add(r);
       }
@@ -673,6 +681,86 @@ public class XdnReplicaCoordinator<NodeIDType> extends AbstractReplicaCoordinato
           new Object[] {myNodeID, serviceName, joinerId, e.toString()});
       r.setHttpResponse(
           buildTextResponse(HttpResponseStatus.INTERNAL_SERVER_ERROR, "handoff failed: " + e));
+    }
+  }
+
+  private static final Pattern PERTURB_PATH =
+      Pattern.compile("/api/v2/services/[^/]+/replica/perturb/?");
+
+  private static boolean isPerturbRequest(XdnHttpRequest r) {
+    String uri = r.getHttpRequest().uri();
+    return uri.startsWith("/api/v2/services/")
+        && PERTURB_PATH.matcher(new QueryStringDecoder(uri).path()).matches();
+  }
+
+  /**
+   * Control endpoint for coordination inference, {@code /api/v2/services/{name}/replica/perturb} on
+   * this node's HTTP frontend (gated by {@code XDN_CLUSTER_PERTURB_ENABLED}):
+   *
+   * <ul>
+   *   <li>{@code POST} with {@code {"peers":["replica-1",2],"delayMs":50,"ttlMs":30000}} delays the
+   *       local member's packets toward those peers (names or ordinals), replacing any earlier
+   *       perturbation; it lapses by itself after {@code ttlMs} (default 30000).
+   *   <li>{@code DELETE} removes the perturbation now.
+   *   <li>{@code GET} reports it.
+   * </ul>
+   *
+   * Every answer is the perturbation's status as JSON, or {@code {"error":...}}.
+   */
+  private void handleClusterPerturbRequest(String serviceName, XdnHttpRequest r) {
+    HttpResponseStatus status = HttpResponseStatus.OK;
+    JSONObject body;
+    try {
+      XdnLatencyPerturber perturber = this.xdnGigapaxosApp.getLatencyPerturber();
+      HttpMethod method = r.getHttpRequest().method();
+      if (!Config.getGlobalBoolean(ReconfigurationConfig.RC.XDN_CLUSTER_PERTURB_ENABLED)) {
+        status = HttpResponseStatus.FORBIDDEN;
+        body = new JSONObject().put("error", "perturbation is disabled on this node");
+      } else if (HttpMethod.GET.equals(method)) {
+        body = perturber.status(serviceName);
+      } else if (HttpMethod.DELETE.equals(method)) {
+        perturber.clear(serviceName);
+        body = perturber.status(serviceName);
+      } else if (HttpMethod.POST.equals(method)) {
+        JSONObject spec =
+            new JSONObject(r.getHttpRequestContent().content().toString(StandardCharsets.UTF_8));
+        JSONArray peerArray = spec.getJSONArray("peers");
+        List<String> peers = new ArrayList<>();
+        for (int i = 0; i < peerArray.length(); i++) {
+          Object peer = peerArray.get(i);
+          peers.add(peer instanceof Number ? "replica-" + peer : peer.toString());
+        }
+        body =
+            perturber.perturb(
+                serviceName, peers, spec.getInt("delayMs"), spec.optLong("ttlMs", 30_000));
+      } else {
+        status = HttpResponseStatus.METHOD_NOT_ALLOWED;
+        body = new JSONObject().put("error", "use GET, POST, or DELETE");
+      }
+    } catch (JSONException | IllegalArgumentException e) {
+      status = HttpResponseStatus.BAD_REQUEST;
+      body = errorJson(e.getMessage());
+    } catch (RuntimeException e) {
+      logger.log(
+          Level.WARNING,
+          "{0} perturbation of {1} failed: {2}",
+          new Object[] {myNodeID, serviceName, e.toString()});
+      status =
+          e instanceof IllegalStateException
+              ? HttpResponseStatus.CONFLICT
+              : HttpResponseStatus.INTERNAL_SERVER_ERROR;
+      body = errorJson(e.getMessage());
+    }
+    HttpResponse response = buildTextResponse(status, body.toString());
+    response.headers().set(HttpHeaderNames.CONTENT_TYPE, "application/json");
+    r.setHttpResponse(response);
+  }
+
+  private static JSONObject errorJson(String message) {
+    try {
+      return new JSONObject().put("error", String.valueOf(message));
+    } catch (JSONException e) {
+      return new JSONObject();
     }
   }
 

@@ -100,4 +100,13 @@ public class XdnBwProbeParserTest {
     edge.slideWindow(60_000, 0, 0, 15_000);
     assertEquals(0, edge.txWindowBytes);
   }
+
+  @Test
+  public void testParseRouteDevice() {
+    assertEquals(
+        "eth1", XdnLatencyPerturber.parseRouteDevice("10.0.1.4 dev eth1 src 10.0.1.2 uid 0 \\"));
+    assertEquals(
+        "lo", XdnLatencyPerturber.parseRouteDevice("local 10.0.1.2 dev lo src 10.0.1.2 uid 0"));
+    assertNull(XdnLatencyPerturber.parseRouteDevice(""));
+  }
 }

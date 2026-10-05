@@ -81,6 +81,7 @@ public class XdnGigapaxosApp
   private final String myNodeId;
   private final Set<IntegerPacketType> packetTypes;
   private final XdnBandwidthProfiler bandwidthProfiler;
+  private final XdnLatencyPerturber latencyPerturber;
   private final ConcurrentHashMap<String, Object> serviceInitLocks = new ConcurrentHashMap<>();
 
   // TODO: remove this metadata as the port is already stored inside the ServiceInstance.
@@ -161,6 +162,7 @@ public class XdnGigapaxosApp
         new Object[] {myNodeId, XdnGigapaxosApp.class.getSimpleName(), Arrays.toString(args)});
 
     this.bandwidthProfiler = new XdnBandwidthProfiler(this.myNodeId);
+    this.latencyPerturber = new XdnLatencyPerturber(this.myNodeId, this.bandwidthProfiler);
     this.serviceInstances = new ConcurrentHashMap<>();
     this.servicePlacementEpoch = new ConcurrentHashMap<>();
     this.activeServicePorts = new HashMap<>();
@@ -1315,6 +1317,7 @@ public class XdnGigapaxosApp
           Config.getGlobalString(ReconfigurationConfig.RC.XDN_CLUSTER_BW_PROBE_IMAGE);
       String probeName = "bwprobe." + clusterContainerName;
       if (startClusterSidecar(probeImage, probeName, clusterContainerName, null)) {
+        this.latencyPerturber.clearStale(probeName);
         this.bandwidthProfiler.register(
             serviceName,
             probeName,
@@ -2268,6 +2271,7 @@ public class XdnGigapaxosApp
                 new Object[] {this.myNodeId, serviceName, placementEpoch, e.getMessage()});
           }
         }
+        this.latencyPerturber.clear(serviceName);
         this.bandwidthProfiler.deregister(serviceName);
         for (String containerName : toBeRemovedContainerNames) {
           Shell.runCommand("docker container rm --force bwprobe." + containerName, true);
@@ -3537,6 +3541,11 @@ public class XdnGigapaxosApp
    */
   public org.json.JSONObject getBandwidthSnapshot(String serviceName) {
     return this.bandwidthProfiler.snapshot(serviceName);
+  }
+
+  /** This node's latency perturber for cluster-mode services (see {@link XdnLatencyPerturber}). */
+  public XdnLatencyPerturber getLatencyPerturber() {
+    return this.latencyPerturber;
   }
 
   /**********************************************************************************************

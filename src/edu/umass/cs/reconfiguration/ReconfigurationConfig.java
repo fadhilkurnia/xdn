@@ -700,6 +700,30 @@ public class ReconfigurationConfig {
         XDN_CLUSTER_BW_WINDOW_MS(15_000L),
 
         /**
+         * Enables the ActiveReplica's latency-perturbation endpoint
+         * (/api/v2/services/{name}/replica/perturb), which delays a cluster member's outbound
+         * packets toward chosen peers for coordination inference. Off by default: the
+         * endpoint is unauthenticated and slows a live service, so enable it only where the
+         * ActiveReplicas' HTTP frontends are reachable by trusted callers alone.
+         * TODO: this should be specific to XDN, and not Gigapaxos config.
+         */
+        XDN_CLUSTER_PERTURB_ENABLED(false),
+
+        /**
+         * Upper bound (ms) on the one-way delay a perturbation may inject. Keep it well
+         * below the failure-detection/election timeout of the services being probed.
+         * TODO: this should be specific to XDN, and not Gigapaxos config.
+         */
+        XDN_CLUSTER_PERTURB_MAX_DELAY_MS(200L),
+
+        /**
+         * Upper bound (ms) on a perturbation's time-to-live; the ActiveReplica removes the
+         * delay by itself once it lapses, whether or not the caller comes back.
+         * TODO: this should be specific to XDN, and not Gigapaxos config.
+         */
+        XDN_CLUSTER_PERTURB_MAX_TTL_MS(60_000L),
+
+        /**
          * A flag to enable/disable batching in HttpActiveReplica.
          */
         HTTP_AR_FRONTEND_BATCH_ENABLED(false),

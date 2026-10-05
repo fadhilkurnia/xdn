@@ -145,6 +145,31 @@ public class XdnBandwidthProfiler {
     this.services.remove(serviceName);
   }
 
+  /** The probe container sharing {@code serviceName}'s member namespace, or null. */
+  public String probeContainerOf(String serviceName) {
+    ServiceState st = this.services.get(serviceName);
+    return st != null ? st.probeContainerName : null;
+  }
+
+  /**
+   * Overlay address of every member of {@code serviceName} by replica name ({@code replica-N} to
+   * IP), this replica included; empty when the service is not profiled or DNS has not answered.
+   */
+  public Map<String, String> replicaAddresses(String serviceName) {
+    ServiceState st = this.services.get(serviceName);
+    if (st == null) {
+      return Map.of();
+    }
+    if (st.ipToReplica.size() < st.clusterSize) {
+      refreshIpMap(st); // a peer that started after the last refresh
+    }
+    Map<String, String> byName = new HashMap<>();
+    for (Map.Entry<String, String> e : st.ipToReplica.entrySet()) {
+      byName.put(e.getValue(), e.getKey());
+    }
+    return byName;
+  }
+
   /**
    * Returns the current edge snapshot for {@code serviceName} as JSON, or null if the service is
    * not profiled (tracer disabled, probe failed, or not a cluster service).
