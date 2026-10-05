@@ -88,6 +88,9 @@ public class LargeCheckpointer {
 	private final String checkpointDir;
 	private final String myID;
 	private ServerSocket serverSock;
+
+	/** Socket/file buffer size for checkpoint transfers (both directions). */
+	private static final int TRANSFER_BUFFER_BYTES = 256 * 1024;
 	private ScheduledExecutorService executor;
 	private boolean closed = false;
 
@@ -368,7 +371,7 @@ public class LargeCheckpointer {
 		synchronized (stringLocker.get(localFilename)) {
 			String request = remoteFilename + "\n";
 			Socket sock = null;
-			FileOutputStream fos = null;
+			OutputStream fos = null;
 			try {
 				sock = new Socket(sockAddr.getAddress(), sockAddr.getPort());
 				log.log(Level.FINE, "LargeCheckpointer.fetchRemoteCheckpoint: connected {0} to get {1} and put at {2}",
@@ -380,10 +383,13 @@ public class LargeCheckpointer {
 					return null;
 				}
 				log.log(Level.FINE, "LargeCheckpointer.fetchRemoteCheckpoint: file created successfully {0}", new Object[]{localFilename});
-				fos = new FileOutputStream(new File(localFilename));
-				byte[] buf = new byte[1024];
+				// Large buffers matter here: XDN relocations move container state (hundreds of
+				// MB) through this path, and a 1 KB read/write loop capped it at ~10 MB/s.
+				fos = new java.io.BufferedOutputStream(
+						new FileOutputStream(new File(localFilename)), TRANSFER_BUFFER_BYTES);
+				byte[] buf = new byte[TRANSFER_BUFFER_BYTES];
 				int nread = 0;
-				int nTotalRead = 0;
+				long nTotalRead = 0;
 				// read from sock, write to file
 				while ((nread = inStream.read(buf)) >= 0) {
 					/* FIXME: need to ensure that the read won't block forever
@@ -604,7 +610,7 @@ public class LargeCheckpointer {
 //							outStream.write(line.getBytes(CHARSET));
 						
 						// read in the binary file and send out
-						final byte[] buffer = new byte[4096];
+						final byte[] buffer = new byte[TRANSFER_BUFFER_BYTES];
 					    for (int read = inStream.read(buffer); read >= 0; read = inStream.read(buffer))
 					        outStream.write(buffer, 0, read);
 					    inStream.close();

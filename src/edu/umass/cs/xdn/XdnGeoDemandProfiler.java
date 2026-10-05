@@ -180,6 +180,11 @@ public class XdnGeoDemandProfiler extends AbstractDemandProfile {
   public XdnGeoDemandProfiler(JSONObject stats) throws JSONException {
     super(stats.getString(KEY_NAME));
     this.windowMillis = computeWindowMillis();
+    // Only the reconfigurator builds profiles from reported stats (via combine); that is the
+    // instance that decides placement, so the warm-up applies here and not to the per-AR
+    // profiles (or unit tests) created by name.
+    this.firstDecisionEligibleAtMs =
+        System.currentTimeMillis() + Config.getGlobalLong(RC.XDN_PLACEMENT_WARMUP_MS);
 
     if (stats.has(KEY_NUM_READS) || stats.has(KEY_NUM_WRITES)) {
       this.totalReads = stats.optLong(KEY_NUM_READS, 0);
@@ -600,8 +605,45 @@ public class XdnGeoDemandProfiler extends AbstractDemandProfile {
       return null;
     }
 
+    // Rolling relocation: never move more than XDN_PLACEMENT_MAX_CHANGES_PER_EPOCH members per
+    // epoch, and respect a cooldown after the previous change, so a self-clustering service keeps
+    // its majority while its replica set migrates toward the demand one member at a time.
+    // The reconfigurator consults the profile twice per demand report (metadata-aware and
+    // legacy path) and expects both answers to agree, so a decision is cached briefly; the
+    // cooldown clock starts only when a decision actually changes the replica set.
+    long now = System.currentTimeMillis();
+    synchronized (this) {
+      if (now < firstDecisionEligibleAtMs) {
+        return null; // warm-up: give every region's ARs a chance to report first
+      }
+      if (cachedDecision != null
+          && now - cachedDecisionAtMs < DECISION_CACHE_MS
+          && curActives.equals(cachedDecisionFor)) {
+        return cachedDecision;
+      }
+      long cooldownMs = Config.getGlobalLong(RC.XDN_PLACEMENT_COOLDOWN_MS);
+      if (lastChangeAtMs > 0 && now - lastChangeAtMs < cooldownMs) {
+        return null;
+      }
+    }
     double[] centroid = calculateCentroidLatLon();
-    Set<String> newActives = findClosestServers(centroid[0], centroid[1], targetReplicas, nodeGeo);
+    Set<String> idealActives =
+        findClosestServers(centroid[0], centroid[1], targetReplicas, nodeGeo);
+    // Leader-aware ordering: the member whose coordination traffic fans out to all peers (the
+    // Raft/Paxos leader, inferred from the bandwidth profiler, never asked of the blackbox) is
+    // retired last, so a multi-hop migration triggers a single election at the end.
+    String protectedNode =
+        Config.getGlobalBoolean(RC.XDN_PLACEMENT_COORDINATOR_LAST)
+            ? inferCoordinatorByTraffic(curActives, appInfo)
+            : null;
+    Set<String> newActives =
+        limitPlacementChanges(
+            curActives,
+            idealActives,
+            centroid,
+            nodeGeo,
+            Config.getGlobalInt(RC.XDN_PLACEMENT_MAX_CHANGES_PER_EPOCH),
+            protectedNode);
     String preferredCoordinator =
         findClosestServers(centroid[0], centroid[1], 1, nodeGeo).iterator().next();
 
@@ -616,7 +658,23 @@ public class XdnGeoDemandProfiler extends AbstractDemandProfile {
         "XdnGeoDemandProfiler placement for {0}: centroid=({1},{2}) actives={3} coord={4}",
         new Object[] {this.name, centroid[0], centroid[1], newActives, preferredCoordinator});
 
-    return new NodeIdsMetadataPair<>(newActives, metadataJson.toString());
+    NodeIdsMetadataPair<String> decision =
+        new NodeIdsMetadataPair<>(newActives, metadataJson.toString());
+    synchronized (this) {
+      if (!newActives.equals(curActives)) {
+        lastChangeAtMs = now;
+        LOGGER.log(
+            Level.INFO,
+            "XdnGeoDemandProfiler {0}: demand centroid ({1},{2}) -> step {3} -> {4} (ideal {5})",
+            new Object[] {
+              this.name, centroid[0], centroid[1], curActives, newActives, idealActives
+            });
+      }
+      cachedDecision = decision;
+      cachedDecisionAtMs = now;
+      cachedDecisionFor = new HashSet<>(curActives);
+    }
+    return decision;
   }
 
   // Demand-weighted centroid over total (read + write) demand per cell.
@@ -664,7 +722,145 @@ public class XdnGeoDemandProfiler extends AbstractDemandProfile {
 
   @Override
   public void justReconfigured() {
-    // no-op
+    // no-op: the cooldown is keyed on decisions that change the set (see getNewActivesPlacement)
+  }
+
+  private static final long DECISION_CACHE_MS = 5_000;
+  private NodeIdsMetadataPair<String> cachedDecision;
+  private long cachedDecisionAtMs;
+  private Set<String> cachedDecisionFor;
+  private long lastChangeAtMs;
+  private long firstDecisionEligibleAtMs;
+
+  private String cachedCoordinator;
+  private long cachedCoordinatorAtMs;
+  private static final long COORDINATOR_CACHE_MS = 10_000;
+  private static final java.net.http.HttpClient HTTP =
+      java.net.http.HttpClient.newBuilder()
+          .connectTimeout(java.time.Duration.ofMillis(1500))
+          .build();
+
+  /**
+   * Infers which current member coordinates the cluster from XDN's bandwidth profiler: for each
+   * active, fetch its replica-info and sum the bytes it sent to {@code replica-*} peers. In a
+   * leader-based protocol one member's fan-out dwarfs the others' (it replicates every write to
+   * every peer); return it when it is at least 2x the runner-up, else null (no clear leader, or
+   * profiling unavailable). Blocking HTTP with short timeouts; called at most once per 10 s.
+   */
+  private String inferCoordinatorByTraffic(Set<String> curActives, ReconfigurableAppInfo appInfo) {
+    long now = System.currentTimeMillis();
+    synchronized (this) {
+      if (now - cachedCoordinatorAtMs < COORDINATOR_CACHE_MS) return cachedCoordinator;
+    }
+    String best = null;
+    long bestScore = -1, secondScore = -1;
+    Map<String, java.net.InetSocketAddress> addrs = appInfo.getAllActiveReplicas();
+    for (String id : curActives) {
+      java.net.InetSocketAddress a = addrs != null ? addrs.get(id) : null;
+      if (a == null) continue;
+      String host = a.getAddress().getHostAddress();
+      int port =
+          a.getPort() + edu.umass.cs.reconfiguration.ReconfigurationConfig.getHTTPPortClearOffset();
+      String url =
+          String.format(
+              "http://%s:%d/api/v2/services/%s/replica/info",
+              host.contains(":") ? "[" + host + "]" : host, port, this.name);
+      long score = -1;
+      try {
+        java.net.http.HttpRequest req =
+            java.net.http.HttpRequest.newBuilder(java.net.URI.create(url))
+                .header("XDN", this.name)
+                .timeout(java.time.Duration.ofMillis(1500))
+                .GET()
+                .build();
+        java.net.http.HttpResponse<String> resp =
+            HTTP.send(req, java.net.http.HttpResponse.BodyHandlers.ofString());
+        if (resp.statusCode() == 200) {
+          JSONObject info = new JSONObject(resp.body());
+          JSONObject bw = info.optJSONObject("bandwidth");
+          org.json.JSONArray edges = bw != null ? bw.optJSONArray("edges") : null;
+          score = 0;
+          for (int i = 0; edges != null && i < edges.length(); i++) {
+            JSONObject e = edges.getJSONObject(i);
+            if (e.optString("peer", "").startsWith("replica-")) score += e.optLong("txBytes", 0);
+          }
+        }
+      } catch (Exception e) {
+        LOGGER.log(Level.FINE, "coordinator inference: {0} unavailable: {1}", new Object[] {id, e});
+      }
+      if (score > bestScore) {
+        secondScore = bestScore;
+        bestScore = score;
+        best = id;
+      } else if (score > secondScore) {
+        secondScore = score;
+      }
+    }
+    String inferred = (bestScore > 0 && bestScore >= 2 * Math.max(secondScore, 0)) ? best : null;
+    LOGGER.log(
+        Level.INFO,
+        "XdnGeoDemandProfiler {0}: inferred coordinator {1} (fan-out {2} vs runner-up {3})",
+        new Object[] {this.name, inferred, bestScore, secondScore});
+    synchronized (this) {
+      cachedCoordinator = inferred;
+      cachedCoordinatorAtMs = now;
+    }
+    return inferred;
+  }
+
+  /**
+   * Steps {@code current} toward {@code ideal} by at most {@code maxChanges} swaps: each swap
+   * retires the current member farthest from the demand centroid (among those not in the ideal set)
+   * and admits the ideal member closest to it. Deterministic given the inputs.
+   */
+  static Set<String> limitPlacementChanges(
+      Set<String> current,
+      Set<String> ideal,
+      double[] centroid,
+      Map<String, Geolocation> nodeGeo,
+      int maxChanges) {
+    return limitPlacementChanges(current, ideal, centroid, nodeGeo, maxChanges, null);
+  }
+
+  /**
+   * As above, but {@code protectedNode} (the inferred cluster coordinator, may be null) is retired
+   * only after every other departing member has moved.
+   */
+  static Set<String> limitPlacementChanges(
+      Set<String> current,
+      Set<String> ideal,
+      double[] centroid,
+      Map<String, Geolocation> nodeGeo,
+      int maxChanges,
+      String protectedNode) {
+    Set<String> leaving = new HashSet<>(current);
+    leaving.removeAll(ideal);
+    if (maxChanges <= 0 || leaving.size() <= maxChanges) {
+      return ideal;
+    }
+    Comparator<String> byDistance =
+        Comparator.comparingDouble(
+            id -> {
+              Geolocation g = nodeGeo.get(id);
+              if (g == null) return Double.MAX_VALUE;
+              double dLat = g.latitude() - centroid[0];
+              double dLon = g.longitude() - centroid[1];
+              return dLat * dLat + dLon * dLon;
+            });
+    List<String> retire = new ArrayList<>(leaving);
+    retire.sort(byDistance.reversed().thenComparing(Comparator.naturalOrder()));
+    if (protectedNode != null && retire.remove(protectedNode)) {
+      retire.add(protectedNode); // coordinator moves last
+    }
+    List<String> admit = new ArrayList<>(ideal);
+    admit.removeAll(current);
+    admit.sort(byDistance.thenComparing(Comparator.naturalOrder()));
+    Set<String> stepped = new HashSet<>(current);
+    for (int i = 0; i < maxChanges && i < retire.size() && i < admit.size(); i++) {
+      stepped.remove(retire.get(i));
+      stepped.add(admit.get(i));
+    }
+    return stepped;
   }
 
   // Cell math: latitude ∈ [-90, 90] maps north-to-south to row ∈ [0, NUM_GRID_ROWS), longitude ∈

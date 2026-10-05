@@ -321,6 +321,59 @@ public class ReconfigurationConfig {
         XDN_DEMAND_WINDOW_MINUTES(-1),
 
         /**
+         * Upper bound on how many replicas a single demand-driven reconfiguration may
+         * swap (default 1 = rolling relocation). Moving one member per epoch keeps a
+         * majority of a self-clustering service (Raft, Paxos) alive throughout a
+         * multi-member relocation; the next demand report continues the move.
+         */
+        XDN_PLACEMENT_MAX_CHANGES_PER_EPOCH(1),
+
+        /**
+         * Minimum time between two demand-driven placement changes of the same
+         * service, so the previous joiner is live before the next member moves.
+         */
+        XDN_PLACEMENT_COOLDOWN_MS(30_000L),
+
+        /**
+         * After a relocated/joined cluster member starts answering on its entry port, its
+         * frontend keeps proxying clients to live replicas for this long, so requests do
+         * not hit a member that is still re-establishing contact with the cluster leader.
+         */
+        XDN_CLUSTER_JOINER_GRACE_MS(5_000L),
+
+        /**
+         * Demand-driven placement makes no decision until this long after the first demand
+         * sample for a service, so that reports from every region have had a chance to
+         * arrive (ARs report at most every 10 s) and the first hop is not decided on one
+         * region's traffic alone.
+         */
+        XDN_PLACEMENT_WARMUP_MS(25_000L),
+
+        /**
+         * gzip the cluster-member state archive during a relocation handoff. Off by default:
+         * on a LAN the transfer is cheap while compressing hundreds of MB on a small AR is
+         * the dominant part of the member's downtime. Turn on for WAN relocations.
+         */
+        XDN_CLUSTER_HANDOFF_GZIP(false),
+
+        /**
+         * Leader-aware rolling relocation for cluster-mode services: infer the cluster's
+         * coordinator (the member whose coordination traffic fans out to every peer, from the
+         * bandwidth profiler's per-peer edges) and retire it last, so a full migration causes
+         * exactly one leader election instead of one per hop.
+         */
+        XDN_PLACEMENT_COORDINATOR_LAST(true),
+
+        /**
+         * On relocation, re-attach the moved cluster member to the overlay with the SAME IP
+         * address it had at the departing node (docker network connect --ip). Keeps identity
+         * for protocols that identify members by address rather than by name (Cassandra-style
+         * gossip rings) and lets peers' cached connections re-establish to the same endpoint.
+         * Falls back to a dynamic address if the old one is not yet released.
+         */
+        XDN_CLUSTER_HANDOFF_PIN_IP(true),
+
+        /**
          *
          */
         MAX_BATCH_SIZE(10000),

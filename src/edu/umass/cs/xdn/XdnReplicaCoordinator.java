@@ -11,6 +11,7 @@ import edu.umass.cs.gigapaxos.interfaces.Replicable;
 import edu.umass.cs.gigapaxos.interfaces.Request;
 import edu.umass.cs.nio.interfaces.IntegerPacketType;
 import edu.umass.cs.nio.interfaces.Messenger;
+import edu.umass.cs.nio.interfaces.NodeConfig;
 import edu.umass.cs.nio.interfaces.Stringifiable;
 import edu.umass.cs.pram.PramReplicaCoordinator;
 import edu.umass.cs.primarybackup.PrimaryBackupManager;
@@ -20,6 +21,7 @@ import edu.umass.cs.primarybackup.packets.ChangePrimaryPacket;
 import edu.umass.cs.reconfiguration.AbstractReconfiguratorDB;
 import edu.umass.cs.reconfiguration.AbstractReplicaCoordinator;
 import edu.umass.cs.reconfiguration.PaxosReplicaCoordinator;
+import edu.umass.cs.reconfiguration.ReconfigurationConfig;
 import edu.umass.cs.reconfiguration.reconfigurationpackets.ClientReconfigurationPacket;
 import edu.umass.cs.reconfiguration.reconfigurationpackets.ReplicableClientRequest;
 import edu.umass.cs.reconfiguration.reconfigurationpackets.SetCoordinatorNodeRequest;
@@ -39,10 +41,13 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.handler.codec.http.*;
 import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -230,6 +235,19 @@ public class XdnReplicaCoordinator<NodeIDType> extends AbstractReplicaCoordinato
 
     // gets service name and its coordinator
     var serviceName = request.getServiceName();
+
+    // Cluster-mode relocation traffic: the joiner's handoff control request, and client requests
+    // that reach a frontend whose member was handed off (or that never hosted the service) and
+    // must be proxied to a live replica so the client never sees the move.
+    Request unwrappedForRelocation =
+        (request instanceof ReplicableClientRequest rcr) ? rcr.getRequest() : request;
+    if (unwrappedForRelocation instanceof XdnHttpRequest
+        || unwrappedForRelocation instanceof XdnHttpRequestBatch) {
+      if (handleClusterRelocationTraffic(serviceName, unwrappedForRelocation, callback)) {
+        return true;
+      }
+    }
+
     var coordinator = this.lookupCoordinator(serviceName);
     if (coordinator == null) {
       // Gigapaxos' default group and the reconfigurator's node-config meta-records
@@ -532,6 +550,221 @@ public class XdnReplicaCoordinator<NodeIDType> extends AbstractReplicaCoordinato
       callback.executed(innerRequest, true);
     }
     return true;
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Cluster-mode relocation: handoff control requests and client-transparent proxying
+  // ---------------------------------------------------------------------------------------
+
+  /** Cached RC placement lookups: serviceName -> (fetch time, frontends "host:port"). */
+  private final Map<String, Map.Entry<Long, List<String>>> placementCache =
+      new ConcurrentHashMap<>();
+
+  private static final long PLACEMENT_CACHE_MS = 2_000;
+
+  /** Frontends that have answered a proxied request successfully (the joiner once it is live). */
+  private final Set<String> readyFrontends = ConcurrentHashMap.newKeySet();
+
+  /** Last time we tried the not-yet-ready joiner first, per frontend. */
+  private final Map<String, Long> joinerProbeAt = new ConcurrentHashMap<>();
+
+  /**
+   * Handles relocation-related HTTP traffic for cluster services. Returns true when the request (or
+   * batch) has been fully answered here.
+   *
+   * <ol>
+   *   <li>A request carrying {@link XdnGigapaxosApp#CLUSTER_HANDOFF_HEADER} is the joiner asking
+   *       this node to hand over its member: stop it, archive its state, answer with a handle.
+   *   <li>If this node handed its member off, or does not host the service at all, client requests
+   *       are proxied to a live replica's frontend (the handoff target, else the RC's current
+   *       placement) so a client pinned to this frontend keeps working through the move.
+   * </ol>
+   */
+  private boolean handleClusterRelocationTraffic(
+      String serviceName, Request inner, ExecutedCallback callback) {
+    XdnHttpRequest[] requests =
+        (inner instanceof XdnHttpRequestBatch batch)
+            ? batch.getRequests()
+            : new XdnHttpRequest[] {(XdnHttpRequest) inner};
+
+    List<XdnHttpRequest> pending = new ArrayList<>();
+    boolean handledAny = false;
+    for (XdnHttpRequest r : requests) {
+      if (r.getHttpRequest().headers().contains(XdnGigapaxosApp.CLUSTER_HANDOFF_HEADER)) {
+        handleClusterHandoffRequest(serviceName, r);
+        handledAny = true;
+      } else {
+        pending.add(r);
+      }
+    }
+
+    if (!pending.isEmpty()) {
+      List<String> targets = null;
+      String handoffTarget = this.xdnGigapaxosApp.getClusterForwardTarget(serviceName);
+      AbstractReplicaCoordinator<NodeIDType> coord = this.lookupCoordinator(serviceName);
+      boolean notServingHere =
+          handoffTarget != null
+              || coord == null
+              || (coord == this.statefulClusterCoordinator
+                  && !this.xdnGigapaxosApp.isClusterMemberServing(serviceName));
+      if (notServingHere) {
+        // Either our member was handed off, or we never hosted the service (stale DNS, or the
+        // client still knows an old node). Candidates come from the RC's current placement.
+        targets = new ArrayList<>();
+        List<String> placement = resolveFrontendsFromReconfigurator(serviceName);
+        // The joiner that took over our member is the natural successor for our clients, but it
+        // is not serving until its handoff + start completes (~10 s). Until it has answered once
+        // we proxy to the survivors and only probe the joiner every PLACEMENT_CACHE_MS.
+        boolean joinerFirst =
+            handoffTarget != null
+                && (this.readyFrontends.contains(handoffTarget)
+                    || System.currentTimeMillis()
+                            - this.joinerProbeAt.getOrDefault(handoffTarget, 0L)
+                        > PLACEMENT_CACHE_MS);
+        if (joinerFirst) {
+          targets.add(handoffTarget);
+          this.joinerProbeAt.put(handoffTarget, System.currentTimeMillis());
+        }
+        for (String f : placement) {
+          if (!f.equals(handoffTarget)) targets.add(f);
+        }
+        if (handoffTarget != null && !joinerFirst) targets.add(handoffTarget);
+      }
+      if (targets == null || targets.isEmpty()) {
+        if (!handledAny) return false; // normal path
+        // mixed batch: handoff done but nothing to proxy to yet -- fail the rest fast
+        for (XdnHttpRequest r : pending) {
+          r.setHttpResponse(
+              buildTextResponse(
+                  HttpResponseStatus.SERVICE_UNAVAILABLE, "replica relocating; retry"));
+        }
+      } else {
+        for (XdnHttpRequest r : pending) {
+          r.setHttpResponse(proxyToAnyFrontend(r, targets));
+        }
+      }
+    }
+    callback.executed(inner, true);
+    return true;
+  }
+
+  private void handleClusterHandoffRequest(String serviceName, XdnHttpRequest r) {
+    String joinerId = r.getHttpRequest().headers().get(XdnGigapaxosApp.CLUSTER_HANDOFF_HEADER);
+    try {
+      String joinerFrontend = frontendAddressOf(joinerId);
+      String handle = this.xdnGigapaxosApp.clusterHandoff(serviceName, joinerFrontend);
+      // fresh relocation cycle: forget which frontends answered during earlier ones
+      this.readyFrontends.clear();
+      this.joinerProbeAt.clear();
+      this.placementCache.remove(serviceName);
+      JSONObject body = new JSONObject();
+      body.put("handle", handle);
+      body.put("to", joinerFrontend);
+      String overlayIp = this.xdnGigapaxosApp.getHandedOffOverlayIp(serviceName);
+      if (overlayIp != null) body.put("overlayIp", overlayIp);
+      r.setHttpResponse(buildTextResponse(HttpResponseStatus.OK, body.toString()));
+      System.out.printf(
+          ">> XDNReplicaCoordinator:%s handed off %s to node %s (%s)%n",
+          myNodeID, serviceName, joinerId, joinerFrontend);
+    } catch (Exception e) {
+      logger.log(
+          Level.WARNING,
+          "{0} handoff of {1} to {2} failed: {3}",
+          new Object[] {myNodeID, serviceName, joinerId, e.toString()});
+      r.setHttpResponse(
+          buildTextResponse(HttpResponseStatus.INTERNAL_SERVER_ERROR, "handoff failed: " + e));
+    }
+  }
+
+  /** "host:httpPort" of another AR's HTTP frontend, from the node config. */
+  @SuppressWarnings("unchecked")
+  private String frontendAddressOf(String nodeId) {
+    NodeConfig<NodeIDType> nodeConfig = (NodeConfig<NodeIDType>) this.messenger.getNodeConfig();
+    // XDN uses String node ids (asserted in the constructor). The app lowercases its node id
+    // (e.g. "ar0" for config id "AR0"), so resolve case-insensitively against the config.
+    NodeIDType id = (NodeIDType) nodeId;
+    InetAddress addr = nodeConfig.getNodeAddress(id);
+    if (addr == null) {
+      for (NodeIDType candidate : nodeConfig.getNodeIDs()) {
+        if (candidate.toString().equalsIgnoreCase(nodeId)) {
+          id = candidate;
+          addr = nodeConfig.getNodeAddress(id);
+          break;
+        }
+      }
+    }
+    if (addr == null) throw new IllegalStateException("unknown node " + nodeId);
+    String host = addr.getHostAddress();
+    int port = nodeConfig.getNodePort(id) + ReconfigurationConfig.getHTTPPortClearOffset();
+    return (host.contains(":") ? "[" + host + "]" : host) + ":" + port;
+  }
+
+  /** Current frontends of the service according to the reconfigurator, excluding this node. */
+  private List<String> resolveFrontendsFromReconfigurator(String serviceName) {
+    Map.Entry<Long, List<String>> cached = this.placementCache.get(serviceName);
+    if (cached != null && System.currentTimeMillis() - cached.getKey() < PLACEMENT_CACHE_MS) {
+      return cached.getValue();
+    }
+    List<String> frontends = new ArrayList<>();
+    try {
+      InetSocketAddress rc = ReconfigurationConfig.getReconfigurators().values().iterator().next();
+      String rcHost = rc.getAddress().getHostAddress();
+      String rcFrontend =
+          (rcHost.contains(":") ? "[" + rcHost + "]" : rcHost)
+              + ":"
+              + (rc.getPort() + ReconfigurationConfig.getHTTPPortClearOffset());
+      String body =
+          this.xdnGigapaxosApp.httpGet(
+              rcFrontend, "/api/v2/services/" + serviceName + "/placement");
+      if (body != null) {
+        JSONArray nodes = new JSONObject(body).getJSONObject("DATA").getJSONArray("NODES");
+        for (int i = 0; i < nodes.length(); i++) {
+          JSONObject n = nodes.getJSONObject(i);
+          if (myNodeID.equals(n.optString("ID"))) continue;
+          String http = n.optString("HTTP_ADDRESS", "");
+          if (http.startsWith("/")) http = http.substring(1);
+          if (!http.isEmpty()) frontends.add(http);
+        }
+      }
+    } catch (Exception e) {
+      logger.log(
+          Level.FINE,
+          "{0} placement lookup for {1} failed: {2}",
+          new Object[] {myNodeID, serviceName, e});
+    }
+    this.placementCache.put(serviceName, Map.entry(System.currentTimeMillis(), frontends));
+    return frontends;
+  }
+
+  /** Proxies to the first frontend that answers with something other than 404/5xx. */
+  private HttpResponse proxyToAnyFrontend(XdnHttpRequest r, List<String> targets) {
+    if (r.getHttpRequest().headers().contains(XdnGigapaxosApp.PROXIED_BY_HEADER)) {
+      // never bounce a proxied request a second time
+      return buildTextResponse(HttpResponseStatus.SERVICE_UNAVAILABLE, "replica relocating; retry");
+    }
+    HttpResponse last = null;
+    for (String target : targets) {
+      FullHttpResponse resp = this.xdnGigapaxosApp.proxyHttpRequest(r, target);
+      if (resp == null) continue;
+      last = resp;
+      int code = resp.status().code();
+      if (code != 404 && code < 500) {
+        this.readyFrontends.add(target);
+        return resp;
+      }
+    }
+    return last != null
+        ? last
+        : buildTextResponse(HttpResponseStatus.SERVICE_UNAVAILABLE, "no reachable replica");
+  }
+
+  private static HttpResponse buildTextResponse(HttpResponseStatus status, String body) {
+    ByteBuf content = Unpooled.copiedBuffer(body.getBytes());
+    HttpHeaders headers = new DefaultHttpHeaders();
+    headers.set(HttpHeaderNames.CONTENT_TYPE, "text/plain; charset=utf-8");
+    headers.setInt(HttpHeaderNames.CONTENT_LENGTH, content.readableBytes());
+    return new DefaultFullHttpResponse(
+        HttpVersion.HTTP_1_1, status, content, headers, new DefaultHttpHeaders());
   }
 
   private static HttpResponse buildNotFoundResponse(String errorMessage, HttpHeaders headers) {

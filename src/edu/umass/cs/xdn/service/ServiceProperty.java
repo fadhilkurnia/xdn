@@ -55,6 +55,16 @@ public class ServiceProperty {
    */
   private Map<String, Integer> ordinalMap;
 
+  /** Default seconds a cluster member gets to exit on SIGTERM before XDN kills it. */
+  public static final int DEFAULT_STOP_GRACE_SECONDS = 15;
+
+  /**
+   * Seconds a cluster member gets to exit on SIGTERM during a relocation handoff ({@code
+   * stop_grace_seconds} in the spec). Stores that are crash-consistent (etcd, Cassandra) can set
+   * this low; a member killed after the grace is restarted from its own log at the new node.
+   */
+  private int stopGraceSeconds = DEFAULT_STOP_GRACE_SECONDS;
+
   private ServiceProperty(
       String serviceName,
       boolean isDeterministic,
@@ -317,6 +327,13 @@ public class ServiceProperty {
             deploymentMode,
             peerPort,
             ordinalMap);
+    if (json.has("stop_grace_seconds") && !json.isNull("stop_grace_seconds")) {
+      int grace = json.getInt("stop_grace_seconds");
+      if (grace < 0 || grace > 600) {
+        throw new IllegalStateException("stop_grace_seconds must be in 0..600 (got " + grace + ")");
+      }
+      prop.stopGraceSeconds = grace;
+    }
 
     // automatically infer is-stateful of component via the state directory
     if (stateDirectory != null && stateDirectory.split(":").length == 2) {
@@ -829,5 +846,12 @@ public class ServiceProperty {
     if (this.ordinalMap != null && !this.ordinalMap.isEmpty()) {
       target.put("ordinal_map", new JSONObject(this.ordinalMap));
     }
+    if (this.stopGraceSeconds != DEFAULT_STOP_GRACE_SECONDS) {
+      target.put("stop_grace_seconds", this.stopGraceSeconds);
+    }
+  }
+
+  public int getStopGraceSeconds() {
+    return stopGraceSeconds;
   }
 }

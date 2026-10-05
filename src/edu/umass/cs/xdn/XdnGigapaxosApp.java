@@ -34,6 +34,7 @@ import io.netty.buffer.Unpooled;
 import io.netty.handler.codec.http.*;
 import io.netty.util.ReferenceCountUtil;
 import java.io.*;
+import java.io.File;
 import java.net.*;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -57,6 +58,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.json.JSONException;
+import org.json.JSONObject;
 
 public class XdnGigapaxosApp
     implements Replicable,
@@ -1161,6 +1163,11 @@ public class XdnGigapaxosApp
     int allocatedPort = PortAllocator.allocate();
     service.allocatedHttpPort = allocatedPort;
 
+    // This node hosts the member again (epoch 0, or a joiner that had handed off earlier and
+    // now inherits a member): any forward target left from that earlier departure is stale.
+    this.clusterForwardTargets.remove(serviceName);
+    this.completedHandoffs.remove(serviceName);
+
     // idempotent restart: drop any stale containers from a previous attempt
     for (String name : service.containerNames) {
       Shell.runCommand("docker rm -f " + name, true);
@@ -1193,6 +1200,23 @@ public class XdnGigapaxosApp
           "missing cluster topology for "
               + serviceName
               + " — coordinator must call setClusterTopology() before restore()");
+    }
+
+    // Persist this epoch's nodeId -> ordinal map in the instance's property: getFinalState()
+    // serializes the property into the xdn:final: payload, which is how the next epoch learns
+    // which ordinals to preserve (see ClusterOrdinals).
+    service.property.setOrdinalMap(new LinkedHashMap<>(topology.ordinalMap()));
+    service.clusterStateDirHost = stateDirMountSource;
+    recordClusterEpochProperty(serviceName, placementEpoch, service.property);
+
+    // Identity-preserving relocation: this replica takes over a departing member. Stop that
+    // member at its old host (freeing the replica-N alias) and pull its data dir into our
+    // freshly prepared mount source, so the container below restarts as the SAME cluster
+    // member from its own on-disk state -- peers see a member come back at a new address, not
+    // a membership change, and the blackbox itself is never told it moved.
+    if (topology.isHandoff()) {
+      pullClusterMemberState(
+          service, serviceName, placementEpoch - 1, topology, stateDirMountSource);
     }
 
     // Identify the cluster member (the stateful component — the one whose Raft joins peers
@@ -1245,7 +1269,8 @@ public class XdnGigapaxosApp
             allocatedPort,
             clusterMember.isStateful() ? stateDirMountSource : null,
             clusterMember.isStateful() ? stateDirMountTarget : null,
-            clusterEnv);
+            clusterEnv,
+            this.inheritedOverlayIps.remove(serviceName));
     if (!isSuccess) {
       throw new RuntimeException("failed to start cluster member for " + serviceName);
     }
@@ -1366,9 +1391,552 @@ public class XdnGigapaxosApp
 
     service.composeFilePath = null;
     service.composeProjectName = null;
+    service.clusterServingSinceMs = System.currentTimeMillis();
     service.initializationSucceed = true;
     this.activeServicePorts.put(serviceName, allocatedPort);
     return true;
+  }
+
+  /**
+   * Cluster-mode counterpart of {@link #reviveContainerizedService}: moves a cluster service to a
+   * new placement epoch on this node according to the replica's role in the relocation.
+   *
+   * <ul>
+   *   <li><b>Survivor</b> (node in both epochs, no handoff): the running member is adopted into the
+   *       new epoch untouched -- same container, same alias, same data dir. Only the bookkeeping
+   *       moves, so the old-epoch drop finds nothing to delete and the blackbox never notices.
+   *   <li><b>Joiner</b> (node new to this epoch): a fresh instance is created and initialized like
+   *       epoch 0, except that with a handoff source the member's data dir is pulled from the
+   *       departing node before start (identity-preserving relocation), and a fresh joiner without
+   *       a partner starts in JOIN phase.
+   * </ul>
+   */
+  private boolean reviveClusterService(
+      String serviceName, ServiceProperty property, int placementEpoch) {
+    ClusterTopology topology = this.clusterTopologies.get(serviceName);
+    if (topology == null) {
+      throw new RuntimeException(
+          "missing cluster topology for "
+              + serviceName
+              + " — coordinator must call setClusterTopology() before restore()");
+    }
+    property.setOrdinalMap(new LinkedHashMap<>(topology.ordinalMap()));
+    String overlay = SwarmOverlayManager.networkName(serviceName);
+    int prevEpoch = placementEpoch - 1;
+    Map<Integer, ServiceInstance> epochs =
+        this.serviceInstances.computeIfAbsent(serviceName, k -> new ConcurrentHashMap<>());
+    ServiceInstance previous = epochs.get(prevEpoch);
+
+    if (!topology.isHandoff() && previous != null && previous.initializationSucceed) {
+      // Survivor: adopt the running member into the new epoch.
+      ServiceInstance adopted =
+          new ServiceInstance(
+              property, serviceName, overlay, previous.allocatedHttpPort, previous.containerNames);
+      adopted.initializationSucceed = true;
+      adopted.clusterStateDirHost = previous.clusterStateDirHost;
+      adopted.clusterServingSinceMs = previous.clusterServingSinceMs;
+      recordClusterEpochProperty(serviceName, placementEpoch, property);
+      epochs.put(placementEpoch, adopted);
+      epochs.remove(prevEpoch); // the old-epoch drop must not tear down what we still run
+      this.services.put(serviceName, adopted);
+      this.servicePlacementEpoch.put(serviceName, placementEpoch);
+      this.activeServicePorts.put(serviceName, adopted.allocatedHttpPort);
+      this.isServiceActive.put(serviceName, true);
+      System.out.printf(
+          ">> %s:XdnGigapaxosApp cluster survivor adopted %s into epoch %d (replica-%d,"
+              + " containers=%s)\n",
+          this.myNodeId, serviceName, placementEpoch, topology.myOrdinal(), adopted.containerNames);
+      return true;
+    }
+
+    // A node that is in both epochs but has no live member (its earlier join failed, or the
+    // process restarted) must NOT be started as a fresh empty member under an existing Raft
+    // identity: a voter that lost its log breaks the protocol's safety assumptions. Fail the
+    // epoch start instead so the reconfigurator's retry / a later placement can recover it.
+    if (!topology.isHandoff() && topology.phase() != ClusterTopology.Phase.JOIN) {
+      throw new IllegalStateException(
+          String.format(
+              "%s: refusing to start %s replica-%d from empty state: this node is a survivor of"
+                  + " epoch %d but has no running member (previous instance %s)",
+              this.myNodeId,
+              serviceName,
+              topology.myOrdinal(),
+              prevEpoch,
+              previous == null ? "missing" : "not initialized"));
+    }
+
+    // Joiner: new instance for this epoch, initialized on the cluster path.
+    List<String> containerNames = new ArrayList<>();
+    for (int idx = 0; idx < property.getComponents().size(); idx++) {
+      containerNames.add(
+          String.format("c%d.e%d.%s.%s.xdn.io", idx, placementEpoch, serviceName, myNodeId));
+    }
+    ServiceInstance service = new ServiceInstance(property, serviceName, overlay, containerNames);
+    epochs.put(placementEpoch, service);
+    this.services.put(serviceName, service);
+    this.servicePlacementEpoch.put(serviceName, placementEpoch);
+    System.out.printf(
+        ">> %s:XdnGigapaxosApp cluster joiner starting %s epoch %d as replica-%d%s\n",
+        this.myNodeId,
+        serviceName,
+        placementEpoch,
+        topology.myOrdinal(),
+        topology.isHandoff()
+            ? " (inheriting from node " + topology.handoffSourceNodeId() + ")"
+            : "");
+    boolean ok;
+    try {
+      synchronized (this.serviceInitLocks.computeIfAbsent(serviceName, k -> new Object())) {
+        ok = initContainerizedClusterService(service, serviceName, placementEpoch);
+      }
+    } catch (RuntimeException e) {
+      // The reconfigurator declares the epoch READY on the survivors' majority and does not
+      // re-send START_EPOCH to a straggler, so a failed handoff would silently leave the cluster
+      // degraded. Keep retrying in the background (the departing node retains the archive);
+      // rethrow so gigapaxos' own epoch-start retry also runs. Both are idempotent.
+      scheduleClusterJoinRetry(service, serviceName, placementEpoch, topology);
+      throw e;
+    }
+    if (ok) this.isServiceActive.put(serviceName, true);
+    return ok;
+  }
+
+  private final Set<String> clusterJoinRetriesInFlight = ConcurrentHashMap.newKeySet();
+
+  private void scheduleClusterJoinRetry(
+      ServiceInstance service, String serviceName, int placementEpoch, ClusterTopology topology) {
+    if (!this.clusterJoinRetriesInFlight.add(serviceName)) return; // already retrying
+    Thread t =
+        new Thread(
+            () -> {
+              try {
+                for (int attempt = 1; attempt <= 60; attempt++) {
+                  try {
+                    Thread.sleep(10_000);
+                  } catch (InterruptedException ie) {
+                    return;
+                  }
+                  ServiceInstance current =
+                      this.serviceInstances.getOrDefault(serviceName, Map.of()).get(placementEpoch);
+                  if (current != service || service.initializationSucceed)
+                    return; // superseded / done
+                  if (!topology.equals(this.clusterTopologies.get(serviceName))) return;
+                  try {
+                    synchronized (
+                        this.serviceInitLocks.computeIfAbsent(serviceName, k -> new Object())) {
+                      if (service.initializationSucceed) return;
+                      System.out.printf(
+                          ">> %s:XdnGigapaxosApp retrying cluster join of %s epoch %d (attempt"
+                              + " %d)\n",
+                          this.myNodeId, serviceName, placementEpoch, attempt);
+                      if (initContainerizedClusterService(service, serviceName, placementEpoch)) {
+                        this.isServiceActive.put(serviceName, true);
+                        return;
+                      }
+                    }
+                  } catch (RuntimeException e) {
+                    logger.log(
+                        Level.WARNING,
+                        "{0} cluster join retry {1} for {2} failed: {3}",
+                        new Object[] {this.myNodeId, attempt, serviceName, e.getMessage()});
+                  }
+                }
+              } finally {
+                this.clusterJoinRetriesInFlight.remove(serviceName);
+              }
+            },
+            "xdn-cluster-join-retry-" + serviceName);
+    t.setDaemon(true);
+    t.start();
+  }
+
+  /** Request header carried by the joiner's handoff control request (value: joiner node id). */
+  public static final String CLUSTER_HANDOFF_HEADER = "X-XDN-Cluster-Handoff";
+
+  /** Header stamped on requests one AR proxies to another, to prevent proxy loops. */
+  public static final String PROXIED_BY_HEADER = "X-XDN-Proxied-By";
+
+  /**
+   * serviceName -> "host:httpPort" of the AR frontend that now serves a cluster member this node
+   * handed off. Survives the old epoch's drop so a client still pinned to this frontend keeps being
+   * served (by proxy) until DNS/its own re-resolution moves it.
+   */
+  private final Map<String, String> clusterForwardTargets = new ConcurrentHashMap<>();
+
+  /**
+   * Pulls a departing cluster member's on-disk state from its old host into {@code destDir}, after
+   * that member is stopped there so its {@code replica-N} alias is released before we claim it.
+   *
+   * <p>Protocol: one HTTP control request to the departing AR's frontend ({@link
+   * #CLUSTER_HANDOFF_HEADER}), which stops the member, tars its data dir, and answers with a
+   * gigapaxos LargeCheckpointer handle; we fetch the tar through that handle and unpack it. The
+   * departing AR learns from the same request where the member went, so it can keep serving its own
+   * clients by proxy. Any failure throws, which fails this epoch start so the reconfigurator
+   * retries rather than starting a member on empty state.
+   */
+  private void pullClusterMemberState(
+      ServiceInstance service,
+      String serviceName,
+      int prevEpoch,
+      ClusterTopology topology,
+      String destDir) {
+    String sourceNode = topology.handoffSourceNodeId();
+    String[] hp = splitHostPort(topology.handoffSourceAddress());
+    long t0 = System.currentTimeMillis();
+    System.out.printf(
+        ">> %s:XdnGigapaxosApp handoff %s replica-%d: requesting member state of node %s at %s\n",
+        this.myNodeId,
+        serviceName,
+        topology.myOrdinal(),
+        sourceNode,
+        topology.handoffSourceAddress());
+
+    DefaultFullHttpRequest req =
+        new DefaultFullHttpRequest(
+            HttpVersion.HTTP_1_1, HttpMethod.POST, "/_xdn/cluster/handoff", Unpooled.EMPTY_BUFFER);
+    req.headers().set("XDN", serviceName);
+    req.headers().set(CLUSTER_HANDOFF_HEADER, this.myNodeId);
+    req.headers().set(HttpHeaderNames.HOST, topology.handoffSourceAddress());
+    req.headers().set(HttpHeaderNames.CONTENT_LENGTH, 0);
+    FullHttpResponse resp;
+    try {
+      resp = httpForwarderClient.execute(hp[0], Integer.parseInt(hp[1]), req);
+    } catch (Exception e) {
+      throw new RuntimeException(
+          String.format(
+              "%s: handoff request for %s to node %s (%s) failed: %s",
+              this.myNodeId, serviceName, sourceNode, topology.handoffSourceAddress(), e),
+          e);
+    }
+    String body = resp.content().toString(StandardCharsets.UTF_8);
+    if (resp.status().code() != 200) {
+      throw new RuntimeException(
+          String.format(
+              "%s: handoff of %s from node %s refused: HTTP %d %s",
+              this.myNodeId, serviceName, sourceNode, resp.status().code(), body));
+    }
+    String handle;
+    try {
+      JSONObject respJson = new JSONObject(body);
+      handle = respJson.getString("handle");
+      String overlayIp = respJson.optString("overlayIp", "");
+      if (!overlayIp.isEmpty()
+          && Config.getGlobalBoolean(ReconfigurationConfig.RC.XDN_CLUSTER_HANDOFF_PIN_IP)) {
+        this.inheritedOverlayIps.put(serviceName, overlayIp);
+      }
+    } catch (JSONException e) {
+      throw new RuntimeException("invalid handoff response: " + body, e);
+    }
+
+    String tarPath =
+        String.format(
+            "/tmp/xdn/final/%s/%s/handoff_e%d.tar", this.myNodeId, serviceName, prevEpoch);
+    Shell.runCommand("mkdir -p " + Paths.get(tarPath).getParent(), true);
+    long tFetch = System.currentTimeMillis();
+    LargeCheckpointer.restoreCheckpointHandle(handle, tarPath);
+    long tUnpack = System.currentTimeMillis();
+    // -xf auto-detects gzip, so the source's XDN_CLUSTER_HANDOFF_GZIP setting does not matter here
+    int code = Shell.runCommand(Arrays.asList("tar", "-C", destDir, "-xf", tarPath), true);
+    long tDone = System.currentTimeMillis();
+    System.out.printf(
+        ">> %s:XdnGigapaxosApp handoff %s replica-%d timing: request %d ms, fetch %d ms (%d bytes),"
+            + " unpack %d ms\n",
+        this.myNodeId,
+        serviceName,
+        topology.myOrdinal(),
+        tFetch - t0,
+        tUnpack - tFetch,
+        new File(tarPath).length(),
+        tDone - tUnpack);
+    Shell.runCommand("rm -f " + tarPath, true);
+    if (code != 0) {
+      throw new RuntimeException(
+          String.format(
+              "%s: failed to unpack handoff state %s (exit %d)", this.myNodeId, tarPath, code));
+    }
+    System.out.printf(
+        ">> %s:XdnGigapaxosApp handoff %s replica-%d complete in %d ms\n",
+        this.myNodeId, serviceName, topology.myOrdinal(), System.currentTimeMillis() - t0);
+  }
+
+  /**
+   * Departing side of a relocation: stops this node's member of {@code serviceName} (probe,
+   * sidecars, then the member gracefully), releases its overlay alias, tars its data dir, and
+   * returns a LargeCheckpointer handle the joiner fetches it through. Records {@code toHttpAddress}
+   * so this frontend proxies later client requests there. Idempotent: a repeated call returns the
+   * same handle.
+   */
+  public String clusterHandoff(String serviceName, String toHttpAddress) {
+    // A retried/late handoff request (the joiner's epoch-start task retries; the reconfigurator
+    // may already have dropped our epoch and deleted the instance) must still get the archive.
+    String completed = this.completedHandoffs.get(serviceName);
+    if (completed != null && new File(completed).exists()) {
+      this.clusterForwardTargets.put(serviceName, toHttpAddress);
+      return this.largeCheckpointer.createCheckpointHandle(this.myNodeId, completed);
+    }
+    Integer epoch = this.servicePlacementEpoch.get(serviceName);
+    Map<Integer, ServiceInstance> epochs = this.serviceInstances.get(serviceName);
+    ServiceInstance instance = (epoch != null && epochs != null) ? epochs.get(epoch) : null;
+    if (instance == null || !instance.property.isClusterManaged()) {
+      throw new IllegalStateException(
+          this.myNodeId + " hosts no cluster member of " + serviceName + " to hand off");
+    }
+    this.clusterForwardTargets.put(serviceName, toHttpAddress);
+    String tarPath = archiveClusterMember(serviceName, instance, epoch, toHttpAddress);
+    return this.largeCheckpointer.createCheckpointHandle(this.myNodeId, tarPath);
+  }
+
+  /**
+   * Stops this node's member of a cluster service (probe, sidecars, then the member, verified via
+   * {@code docker inspect}), releases its overlay alias, and archives its data dir to {@code
+   * /tmp/xdn/final/<node>/<svc>/<epoch>/cluster_state.tar[.gz]}. Idempotent per epoch; the archive
+   * path is remembered in {@code completedHandoffs} so any later handoff request is served from it.
+   * Used by the handoff request AND by drop-epoch, so a member whose epoch is dropped before its
+   * successor asked for it is preserved rather than destroyed.
+   */
+  private String archiveClusterMember(
+      String serviceName, ServiceInstance instance, int epoch, String toHttpAddress) {
+    boolean gzip = Config.getGlobalBoolean(ReconfigurationConfig.RC.XDN_CLUSTER_HANDOFF_GZIP);
+    String tarPath =
+        String.format(
+            "/tmp/xdn/final/%s/%s/%d/cluster_state.tar%s",
+            this.myNodeId, serviceName, epoch, gzip ? ".gz" : "");
+    synchronized (this.serviceInitLocks.computeIfAbsent(serviceName, k -> new Object())) {
+      if (!new File(tarPath).exists()) {
+        long t0 = System.currentTimeMillis();
+        ServiceComponent member = instance.property.getStatefulComponent();
+        if (member == null) member = instance.property.getEntryComponent();
+        int memberIdx = instance.property.getComponents().indexOf(member);
+        String memberContainer = instance.containerNames.get(memberIdx);
+        // Remember the member's overlay address so the joiner can re-attach with the same IP --
+        // read it BEFORE stopping: a stopped container reports an empty IPAddress.
+        // (Full `docker inspect` JSON: Shell splits commands on whitespace, so a Go template
+        // with spaces cannot be passed.)
+        ShellOutput inspect = Shell.runCommandWithOutput("docker inspect " + memberContainer, true);
+        if (inspect != null && inspect.exitCode == 0 && inspect.stdout != null) {
+          try {
+            JSONObject nets =
+                new org.json.JSONArray(inspect.stdout)
+                    .getJSONObject(0)
+                    .getJSONObject("NetworkSettings")
+                    .getJSONObject("Networks");
+            JSONObject ov = nets.optJSONObject(SwarmOverlayManager.networkName(serviceName));
+            String ip = ov != null ? ov.optString("IPAddress", "") : "";
+            if (!ip.isEmpty()) this.handedOffOverlayIps.put(serviceName, ip);
+          } catch (JSONException e) {
+            logger.log(
+                Level.FINE,
+                "could not read overlay IP of {0}: {1}",
+                new Object[] {memberContainer, e});
+          }
+        }
+        // The stateless probe ignores SIGTERM and would eat the whole stop grace period.
+        Shell.runCommand("docker kill bwprobe." + memberContainer, true);
+        long tProbe = System.currentTimeMillis();
+        for (int i = 0; i < instance.containerNames.size(); i++) {
+          if (i != memberIdx) {
+            Shell.runCommand("docker stop -t 5 " + instance.containerNames.get(i), true);
+          }
+        }
+        long tSidecars = System.currentTimeMillis();
+        // The archive must be taken from a quiescent data dir: a large member (big SQLite/Raft
+        // files) can outlive `docker stop`'s grace, and tar of a live dir fails with "file
+        // changed as we read it". Confirm the container is not running before archiving.
+        dumpContainerLog(memberContainer, "before stop");
+        int grace = instance.property.getStopGraceSeconds();
+        int stopCode = Shell.runCommand("docker stop -t " + grace + " " + memberContainer, true);
+        long tStop = System.currentTimeMillis();
+        dumpContainerLog(memberContainer, "after stop");
+        boolean stoppedInTime = waitUntilContainerStopped(memberContainer, 5_000L + 1000L * grace);
+        if (!stoppedInTime) {
+          Shell.runCommand("docker kill " + memberContainer, true);
+          waitUntilContainerStopped(memberContainer, 5_000);
+        }
+        long stoppedAt = System.currentTimeMillis();
+        System.out.printf(
+            ">> %s:XdnGigapaxosApp stop breakdown for %s: probe-kill %d ms, sidecars %d ms,"
+                + " docker-stop %d ms (exit %d), wait %d ms%s\n",
+            this.myNodeId,
+            memberContainer,
+            tProbe - t0,
+            tSidecars - tProbe,
+            tStop - tSidecars,
+            stopCode,
+            stoppedAt - tStop,
+            stoppedInTime ? "" : " (killed)");
+        Shell.runCommand(
+            "docker network disconnect "
+                + SwarmOverlayManager.networkName(serviceName)
+                + " "
+                + memberContainer,
+            true);
+        Shell.runCommand("mkdir -p " + Paths.get(tarPath).getParent(), true);
+        String tmpTar = tarPath + ".part";
+        int code = -1;
+        for (int attempt = 1; attempt <= 2 && code != 0; attempt++) {
+          List<String> tar = new ArrayList<>();
+          tar.add("tar");
+          if (isGnuTar()) tar.add("--warning=no-file-changed"); // bsdtar (macOS) has no such flag
+          tar.addAll(
+              Arrays.asList(
+                  "-C", instance.clusterStateDirHost, gzip ? "-czf" : "-cf", tmpTar, "."));
+          code = Shell.runCommand(tar, true);
+          // GNU tar exit 1 = "some files differ": only possible if something still wrote to the
+          // dir; with the container confirmed stopped the archive is complete, so accept it --
+          // but only when an archive was actually produced (a usage error also exits 1).
+          if (code == 1 && isGnuTar() && new File(tmpTar).length() > 0) code = 0;
+        }
+        if (code != 0 || !new File(tmpTar).renameTo(new File(tarPath))) {
+          throw new RuntimeException(
+              String.format(
+                  "%s: failed to archive %s state for handoff (exit %d)",
+                  this.myNodeId, serviceName, code));
+        }
+        System.out.printf(
+            ">> %s:XdnGigapaxosApp archived %s member %s for %s in %d ms (stop %d ms, archive %d"
+                + " ms, %d bytes)\n",
+            this.myNodeId,
+            serviceName,
+            memberContainer,
+            toHttpAddress != null
+                ? "handoff to " + toHttpAddress
+                : "a late handoff (epoch dropped)",
+            System.currentTimeMillis() - t0,
+            stoppedAt - t0,
+            System.currentTimeMillis() - stoppedAt,
+            new File(tarPath).length());
+      }
+      this.completedHandoffs.put(serviceName, tarPath);
+    }
+    return tarPath;
+  }
+
+  /** serviceName -> archive of the member this node handed off (kept for retried requests). */
+  private final Map<String, String> completedHandoffs = new ConcurrentHashMap<>();
+
+  /** serviceName -> overlay IP the handed-off member had here (returned to the joiner). */
+  private final Map<String, String> handedOffOverlayIps = new ConcurrentHashMap<>();
+
+  /** serviceName -> overlay IP this joiner should pin when attaching the inherited member. */
+  private final Map<String, String> inheritedOverlayIps = new ConcurrentHashMap<>();
+
+  /** Overlay IP of the member this node handed off, or null. */
+  public String getHandedOffOverlayIp(String serviceName) {
+    return this.handedOffOverlayIps.get(serviceName);
+  }
+
+  /**
+   * serviceName -> (placement epoch -> serialized ServiceProperty incl. that epoch's ordinal map).
+   * A surviving cluster member adopts its instance into the new epoch and drops the old-epoch
+   * entry, but a joiner may still ask it for the OLD epoch's final state (the departing node may be
+   * slow, partitioned, or paused); the answer must carry the old ordinal map, so it is kept here.
+   */
+  private final Map<String, Map<Integer, String>> clusterEpochProperties =
+      new ConcurrentHashMap<>();
+
+  private void recordClusterEpochProperty(String serviceName, int epoch, ServiceProperty p) {
+    this.clusterEpochProperties
+        .computeIfAbsent(serviceName, k -> new ConcurrentHashMap<>())
+        .put(epoch, p.toJsonString());
+  }
+
+  /** Last lines of a member's own log, for diagnosing slow shutdowns during a handoff. */
+  private void dumpContainerLog(String container, String when) {
+    ShellOutput out = Shell.runCommandWithOutput("docker logs --since 45s " + container, true);
+    String text =
+        out == null
+            ? "(no output)"
+            : ((out.stdout == null ? "" : out.stdout) + (out.stderr == null ? "" : out.stderr));
+    System.out.printf(
+        ">> %s:XdnGigapaxosApp %s log %s:\n%s\n",
+        this.myNodeId,
+        container,
+        when,
+        text.length() > 6000 ? text.substring(text.length() - 6000) : text);
+  }
+
+  private static volatile Boolean gnuTar;
+
+  /** True for GNU tar (Linux); false for bsdtar (macOS), whose flags differ. */
+  private static boolean isGnuTar() {
+    Boolean g = gnuTar;
+    if (g == null) {
+      ShellOutput out = Shell.runCommandWithOutput("tar --version", true);
+      g = out != null && out.stdout != null && out.stdout.contains("GNU tar");
+      gnuTar = g;
+    }
+    return g;
+  }
+
+  private boolean waitUntilContainerStopped(String containerName, long timeoutMs) {
+    long deadline = System.currentTimeMillis() + timeoutMs;
+    while (System.currentTimeMillis() < deadline) {
+      ShellOutput out =
+          Shell.runCommandWithOutput("docker inspect -f {{.State.Running}} " + containerName, true);
+      String running = out != null && out.stdout != null ? out.stdout.trim() : "";
+      if (!running.equals("true")) return true; // stopped, or gone
+      try {
+        Thread.sleep(250);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        return false;
+      }
+    }
+    return false;
+  }
+
+  /** "host:httpPort" of the frontend now serving a member this node handed off, or null. */
+  public String getClusterForwardTarget(String serviceName) {
+    return this.clusterForwardTargets.get(serviceName);
+  }
+
+  /**
+   * Proxies a client's HTTP request to another AR frontend (a live replica of the service), keeping
+   * the XDN routing header and stamping {@link #PROXIED_BY_HEADER}. Returns null on failure.
+   */
+  public FullHttpResponse proxyHttpRequest(XdnHttpRequest xdnRequest, String hostPort) {
+    String[] hp = splitHostPort(hostPort);
+    FullHttpRequest copy = copyHttpRequest(xdnRequest);
+    copy.headers().set(PROXIED_BY_HEADER, this.myNodeId);
+    copy.headers().set(HttpHeaderNames.HOST, hostPort);
+    try {
+      return httpForwarderClient.execute(hp[0], Integer.parseInt(hp[1]), copy);
+    } catch (Exception e) {
+      logger.log(
+          Level.WARNING,
+          "{0}:{1} - proxy to {2} failed for {3}: {4}",
+          new Object[] {
+            this.myNodeId,
+            this.getClass().getSimpleName(),
+            hostPort,
+            xdnRequest.getServiceName(),
+            e.getMessage()
+          });
+      return null;
+    }
+  }
+
+  /** Plain HTTP GET against {@code hostPort}; returns the body or null. Used for RC lookups. */
+  public String httpGet(String hostPort, String path) {
+    String[] hp = splitHostPort(hostPort);
+    DefaultFullHttpRequest req =
+        new DefaultFullHttpRequest(
+            HttpVersion.HTTP_1_1, HttpMethod.GET, path, Unpooled.EMPTY_BUFFER);
+    req.headers().set(HttpHeaderNames.HOST, hostPort);
+    try {
+      FullHttpResponse resp = httpForwarderClient.execute(hp[0], Integer.parseInt(hp[1]), req);
+      return resp.status().code() == 200 ? resp.content().toString(StandardCharsets.UTF_8) : null;
+    } catch (Exception e) {
+      return null;
+    }
+  }
+
+  /** Splits "host:port" / "[v6]:port" into {host, port}. */
+  static String[] splitHostPort(String hostPort) {
+    int i = hostPort.lastIndexOf(':');
+    String host = hostPort.substring(0, i);
+    if (host.startsWith("[") && host.endsWith("]")) host = host.substring(1, host.length() - 1);
+    return new String[] {host, hostPort.substring(i + 1)};
   }
 
   /**
@@ -1469,6 +2037,12 @@ public class XdnGigapaxosApp
       property = ServiceProperty.createFromJsonString(encodedServiceProperty);
     } catch (JSONException e) {
       throw new RuntimeException(e);
+    }
+
+    // Cluster services replicate their own state: no statediff, no tar restore. Relocation is
+    // handled per replica role (survivor adopts, joiner inherits a departing member).
+    if (property.isClusterManaged()) {
+      return reviveClusterService(serviceName, property, placementEpoch);
     }
 
     // prepare statediff directory, if required
@@ -1675,7 +2249,25 @@ public class XdnGigapaxosApp
         assert exitCode == 0 : "failed to remove compose directory " + composeDir;
       }
     } else {
+      boolean clusterStatePreserved = true;
       if (serviceInstance.property.isClusterManaged()) {
+        // The reconfigurator drops our epoch as soon as the new epoch has a majority -- which can
+        // be BEFORE our successor asked for this member's state (slow joiner, paused/partitioned
+        // node). Never destroy a member that has not been handed off: archive it first so the
+        // successor's (retried) handoff request can still be served from the archive.
+        if (!this.completedHandoffs.containsKey(serviceName)
+            && serviceInstance.clusterStateDirHost != null) {
+          try {
+            archiveClusterMember(serviceName, serviceInstance, placementEpoch, null);
+          } catch (RuntimeException e) {
+            clusterStatePreserved = false;
+            logger.log(
+                Level.SEVERE,
+                "{0} could not archive cluster member {1} before dropping epoch {2}; keeping"
+                    + " its data dir: {3}",
+                new Object[] {this.myNodeId, serviceName, placementEpoch, e.getMessage()});
+          }
+        }
         this.bandwidthProfiler.deregister(serviceName);
         for (String containerName : toBeRemovedContainerNames) {
           Shell.runCommand("docker container rm --force bwprobe." + containerName, true);
@@ -1684,6 +2276,13 @@ public class XdnGigapaxosApp
       for (String containerName : toBeRemovedContainerNames) {
         boolean isSuccess = this.removeContainer(containerName);
         assert isSuccess : "failed to remove container " + containerName;
+      }
+      // A cluster member's data dir lives outside the recorder tree; drop it with the epoch,
+      // but only once its contents are safe in the handoff archive.
+      if (serviceInstance.property.isClusterManaged()
+          && serviceInstance.clusterStateDirHost != null
+          && clusterStatePreserved) {
+        Shell.runCommand("rm -rf " + serviceInstance.clusterStateDirHost, true);
       }
     }
 
@@ -2777,6 +3376,16 @@ public class XdnGigapaxosApp
             + " epoch="
             + epoch);
 
+    // Cluster services: the payload is the epoch's property (with its ordinal map) plus a token.
+    // Answer from the per-epoch record so a survivor that already adopted its instance into a
+    // newer epoch still serves a joiner asking for the old one.
+    Map<Integer, String> clusterProps = this.clusterEpochProperties.get(name);
+    if (clusterProps != null && clusterProps.get(epoch) != null) {
+      return String.format(
+          "%s%d::%s::cluster",
+          ServiceProperty.XDN_EPOCH_FINAL_STATE_PREFIX, epoch, clusterProps.get(epoch));
+    }
+
     // Validate the service instance
     Map<Integer, ServiceInstance> epochToInstanceMap = this.serviceInstances.get(name);
     if (epochToInstanceMap == null) {
@@ -2795,6 +3404,18 @@ public class XdnGigapaxosApp
                   "Ignoring capture final state request for an unknown " + "epoch=%d for name=%s",
                   epoch, name));
       return null;
+    }
+
+    // Cluster services carry no blackbox state in the epoch payload -- the joiner pulls the
+    // departing member's data dir directly (pullClusterMemberState). What the payload MUST
+    // carry is the service property with this epoch's ordinal map, plus a non-empty state
+    // token so the "xdn:final:<epoch>::<property>::<state>" split stays 3-way.
+    if (serviceInstance.property.isClusterManaged()) {
+      return String.format(
+          "%s%d::%s::cluster",
+          ServiceProperty.XDN_EPOCH_FINAL_STATE_PREFIX,
+          epoch,
+          serviceInstance.property.toJsonString());
     }
 
     // Check if the final state is already captured previously
@@ -2877,6 +3498,37 @@ public class XdnGigapaxosApp
   public boolean hostsService(String serviceName) {
     Map<Integer, ServiceInstance> instances = this.serviceInstances.get(serviceName);
     return instances != null && !instances.isEmpty();
+  }
+
+  /**
+   * True when this node's instance of a cluster service is live and serving locally: it exists, its
+   * initialization (container start + entry-port readiness) completed, and it has not been handed
+   * off to another node. A joiner mid-handoff and a departing node both return false, so the
+   * frontend proxies their clients to a live replica instead of forwarding into a dead port.
+   */
+  public boolean isClusterMemberServing(String serviceName) {
+    if (this.clusterForwardTargets.containsKey(serviceName)) return false;
+    Integer epoch = this.servicePlacementEpoch.get(serviceName);
+    Map<Integer, ServiceInstance> epochs = this.serviceInstances.get(serviceName);
+    ServiceInstance instance = (epoch != null && epochs != null) ? epochs.get(epoch) : null;
+    if (instance == null
+        || !instance.property.isClusterManaged()
+        || !Boolean.TRUE.equals(instance.initializationSucceed)) {
+      return false;
+    }
+    // A member that just (re)started answers on its port before it has re-established contact
+    // with the cluster leader; keep proxying its clients to live replicas for a short grace.
+    long grace = Config.getGlobalLong(ReconfigurationConfig.RC.XDN_CLUSTER_JOINER_GRACE_MS);
+    return instance.clusterServingSinceMs == 0
+        || System.currentTimeMillis() - instance.clusterServingSinceMs >= grace;
+  }
+
+  /** True when this node hosts {@code serviceName} as a cluster-mode service (any state). */
+  public boolean hostsClusterService(String serviceName) {
+    Map<Integer, ServiceInstance> epochs = this.serviceInstances.get(serviceName);
+    if (epochs == null) return false;
+    for (ServiceInstance i : epochs.values()) if (i.property.isClusterManaged()) return true;
+    return false;
   }
 
   /**
@@ -3034,6 +3686,35 @@ public class XdnGigapaxosApp
       String mountDirSource,
       String mountDirTarget,
       Map<String, String> env) {
+    return startClusterContainer(
+        imageName,
+        containerName,
+        overlayNetwork,
+        replicaName,
+        entryPort,
+        allocatedHttpPort,
+        mountDirSource,
+        mountDirTarget,
+        env,
+        null);
+  }
+
+  /**
+   * As above; {@code pinnedOverlayIp} (may be null) is the overlay address a relocated member had
+   * at its previous node, requested via {@code --ip} so address-identified protocols see the same
+   * endpoint. If Docker refuses (address not released yet), the attach is retried without it.
+   */
+  private boolean startClusterContainer(
+      String imageName,
+      String containerName,
+      String overlayNetwork,
+      String replicaName,
+      Integer entryPort,
+      int allocatedHttpPort,
+      String mountDirSource,
+      String mountDirTarget,
+      Map<String, String> env,
+      String pinnedOverlayIp) {
 
     Shell.runCommand("docker container rm --force " + containerName, true);
 
@@ -3099,11 +3780,36 @@ public class XdnGigapaxosApp
       return false;
     }
 
-    // Attach the overlay with the stable replica alias before the process starts.
+    // Attach the overlay with the stable replica alias before the process starts (and, on
+    // relocation, with the member's previous overlay IP when it can be pinned).
     String connectCommand =
         String.format(
             "docker network connect --alias %s %s %s", replicaName, overlayNetwork, containerName);
-    exitCode = Shell.runCommand(connectCommand, false);
+    if (pinnedOverlayIp != null && !pinnedOverlayIp.isEmpty()) {
+      String pinned =
+          String.format(
+              "docker network connect --alias %s --ip %s %s %s",
+              replicaName, pinnedOverlayIp, overlayNetwork, containerName);
+      exitCode = Shell.runCommand(pinned, false);
+      if (exitCode == 0) {
+        System.out.printf(
+            ">> %s:XdnGigapaxosApp %s re-attached to %s as %s with inherited IP %s\n",
+            this.myNodeId, containerName, overlayNetwork, replicaName, pinnedOverlayIp);
+      } else {
+        logger.log(
+            Level.WARNING,
+            "{0}:{1} could not pin overlay IP {2} for {3}; attaching with a dynamic address",
+            new Object[] {
+              this.myNodeId.toUpperCase(),
+              this.getClass().getSimpleName(),
+              pinnedOverlayIp,
+              containerName
+            });
+        exitCode = Shell.runCommand(connectCommand, false);
+      }
+    } else {
+      exitCode = Shell.runCommand(connectCommand, false);
+    }
     if (exitCode != 0) {
       logger.log(
           Level.SEVERE,

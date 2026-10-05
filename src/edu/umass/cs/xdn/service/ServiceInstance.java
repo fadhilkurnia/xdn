@@ -24,6 +24,16 @@ public class ServiceInstance {
   /** composeProjectName is non-null when the instance is managed via docker compose. */
   public String composeProjectName;
 
+  /**
+   * Host-side bind-mount source of a cluster member's state dir. Recorded explicitly (rather than
+   * derived from the epoch) because a surviving cluster member keeps its epoch-0 directory and
+   * container across placement epochs.
+   */
+  public String clusterStateDirHost;
+
+  /** Wall-clock time this cluster member started serving locally (0 = not yet). */
+  public volatile long clusterServingSinceMs;
+
   /** state directory inside the stateful component of this service */
   public final String stateDirectory;
 

@@ -476,6 +476,14 @@ public final class XdnHttpForwarderClient implements Closeable {
    */
   private static final int POOL_PREWARM_SIZE = Integer.getInteger("XDN_HTTP_POOL_PREWARM_SIZE", 8);
 
+  /**
+   * When the upstream closes a connection after its response (Connection: close), open and park a
+   * replacement in the background so the next request does not pay the connect on its critical
+   * path. Disable with {@code -DXDN_HTTP_REPLENISH_ON_CLOSE=false}.
+   */
+  private static final boolean REPLENISH_ON_CLOSE =
+      Boolean.parseBoolean(System.getProperty("XDN_HTTP_REPLENISH_ON_CLOSE", "true"));
+
   private FixedChannelPool poolFor(Origin origin) {
     return pools.computeIfAbsent(origin, this::createAndWarmPool);
   }
@@ -794,6 +802,7 @@ public final class XdnHttpForwarderClient implements Closeable {
       if (!HttpUtil.isKeepAlive(response)) {
         release();
         channel.close();
+        replenish(pool, slot);
         return;
       }
       // Fast-path reuse: park the still-active channel for the next request instead of
@@ -805,6 +814,32 @@ public final class XdnHttpForwarderClient implements Closeable {
         return;
       }
       release();
+    }
+
+    /**
+     * The server closed this connection (e.g. WordPress sends Connection: close on every response),
+     * so the parked slot is empty and the next request would pay a TCP connect plus the pool's
+     * acquire round-trips. Open a replacement off the critical path and park it, so the next
+     * request takes the fast path. No-op if a channel is already parked.
+     */
+    private void replenish(FixedChannelPool pool, AtomicReference<Channel> slot) {
+      if (!REPLENISH_ON_CLOSE || slot == null || slot.get() != null) {
+        return;
+      }
+      pool.acquire()
+          .addListener(
+              (Future<Channel> f) -> {
+                Channel fresh = f.isSuccess() ? f.getNow() : null;
+                if (fresh == null) {
+                  return;
+                }
+                if (!fresh.isActive() || !slot.compareAndSet(null, fresh)) {
+                  releaseQuietly(pool, fresh);
+                  if (!fresh.isActive()) {
+                    fresh.close();
+                  }
+                }
+              });
     }
 
     void fail(Throwable throwable) {
