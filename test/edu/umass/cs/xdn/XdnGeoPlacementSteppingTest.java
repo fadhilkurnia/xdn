@@ -126,4 +126,29 @@ public class XdnGeoPlacementSteppingTest {
     assertNull(XdnGeoDemandProfiler.dominantSender(Map.of("1", -1L, "2", -1L)));
     assertNull(XdnGeoDemandProfiler.dominantSender(Map.of()));
   }
+
+  private static final double[] EAST = {38.9, -77.2};
+
+  @Test
+  public void coordinationAwarePlacementClustersTheCriticalSetNearWrites() {
+    // 3 east nodes (1,2,3), 3 west nodes (4,5,6); writers in the west, readers in the east
+    assertEquals(
+        Set.of("5", "6", "3"), // the 2 nodes nearest the writers, then the nearest to the readers
+        XdnGeoDemandProfiler.coordinationAwarePlacement(WEST, EAST, 2, 3, GEO));
+    // nothing waits beyond the member taking the write: one member near writers, rest near readers
+    assertEquals(
+        Set.of("6", "3", "2"),
+        XdnGeoDemandProfiler.coordinationAwarePlacement(WEST, EAST, 1, 3, GEO));
+    // a write waits for every member: all of them follow the writers
+    assertEquals(
+        Set.of("4", "5", "6"),
+        XdnGeoDemandProfiler.coordinationAwarePlacement(WEST, EAST, 3, 3, GEO));
+    assertEquals(
+        Set.of("4", "5", "6"),
+        XdnGeoDemandProfiler.coordinationAwarePlacement(WEST, EAST, 7, 3, GEO));
+    // readers and writers in the same place: the plain closest-N answer
+    assertEquals(
+        Set.of("1", "2", "3"),
+        XdnGeoDemandProfiler.coordinationAwarePlacement(EAST, EAST, 2, 3, GEO));
+  }
 }

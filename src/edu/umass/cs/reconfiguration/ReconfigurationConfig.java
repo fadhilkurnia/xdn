@@ -365,6 +365,16 @@ public class ReconfigurationConfig {
         XDN_PLACEMENT_COORDINATOR_LAST(true),
 
         /**
+         * Coordination-aware placement for cluster-mode services: place as many members as
+         * a write waits for (measured by coordination inference, which the reconfigurator
+         * then triggers by itself) near the demand that writes, and the remaining members
+         * near the demand that reads. Off, or while no confident measurement exists, every
+         * member follows the centroid of all demand. Needs XDN_CLUSTER_PERTURB_ENABLED on
+         * the ActiveReplicas for the inference to run.
+         */
+        XDN_PLACEMENT_COORDINATION_AWARE(false),
+
+        /**
          * On relocation, re-attach the moved cluster member to the overlay with the SAME IP
          * address it had at the departing node (docker network connect --ip). Keeps identity
          * for protocols that identify members by address rather than by name (Cassandra-style

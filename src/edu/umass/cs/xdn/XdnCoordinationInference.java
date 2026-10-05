@@ -87,6 +87,7 @@ public final class XdnCoordinationInference {
   private Integer flipPoint;
   private Integer quorum;
   private Boolean confident;
+  private boolean notApplicable;
   private String note;
 
   private XdnCoordinationInference(
@@ -140,6 +141,42 @@ public final class XdnCoordinationInference {
     return run.toJson();
   }
 
+  /** What the latest inference of a service says, as far as placement is concerned. */
+  public enum Outcome {
+    /** No inference was run. */
+    NONE,
+    RUNNING,
+    /** A confident answer: {@link Summary#quorum} of {@link Summary#members} members. */
+    QUORUM,
+    /** The run failed, or its answer was not confident. */
+    INCONCLUSIVE,
+    /** The service is not a cluster-mode service; inference does not apply to it. */
+    NOT_APPLICABLE
+  }
+
+  /**
+   * @param quorum members on a write's critical path, the anchor included (only for {@link
+   *     Outcome#QUORUM})
+   * @param members the service's size when that was measured
+   */
+  public record Summary(Outcome outcome, int quorum, int members) {}
+
+  /** The latest inference of {@code serviceName}, reduced to what placement needs. */
+  public static Summary summary(String serviceName) {
+    XdnCoordinationInference run = RUNS.get(serviceName);
+    if (run == null) {
+      return new Summary(Outcome.NONE, 0, 0);
+    }
+    synchronized (run) {
+      if (run.state.equals("running")) return new Summary(Outcome.RUNNING, 0, 0);
+      if (run.notApplicable) return new Summary(Outcome.NOT_APPLICABLE, 0, 0);
+      if (run.state.equals("done") && Boolean.TRUE.equals(run.confident) && run.quorum != null) {
+        return new Summary(Outcome.QUORUM, run.quorum, run.memberCount);
+      }
+      return new Summary(Outcome.INCONCLUSIVE, 0, 0);
+    }
+  }
+
   /** Status or result of the latest inference of {@code serviceName}; null if none was run. */
   public static JSONObject status(String serviceName) {
     XdnCoordinationInference run = RUNS.get(serviceName);
@@ -180,6 +217,9 @@ public final class XdnCoordinationInference {
       JSONObject info = replicaInfo(e.getValue(), PASSIVE_WINDOW_MS);
       String replica = info.optString("clusterReplica", null);
       if (replica == null) {
+        synchronized (this) {
+          this.notApplicable = true;
+        }
         throw new IllegalStateException(
             "node " + e.getKey() + " does not report a cluster replica name for " + serviceName);
       }

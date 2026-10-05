@@ -626,9 +626,28 @@ public class XdnGeoDemandProfiler extends AbstractDemandProfile {
         return null;
       }
     }
-    double[] centroid = calculateCentroidLatLon();
-    Set<String> idealActives =
-        findClosestServers(centroid[0], centroid[1], targetReplicas, nodeGeo);
+    double[] centroid = calculateCentroidLatLon(true, true);
+    Set<String> idealActives = null;
+    if (Config.getGlobalBoolean(RC.XDN_PLACEMENT_COORDINATION_AWARE)) {
+      int criticalSetSize = resolveCriticalSetSize(curActives, appInfo, now);
+      if (criticalSetSize == HOLD_PLACEMENT) {
+        // An inference is running or about to be retried. Do not move members under a probe,
+        // and do not migrate by the centroid rule only to migrate again once the answer is in.
+        return null;
+      }
+      if (criticalSetSize > 0) {
+        idealActives =
+            coordinationAwarePlacement(
+                calculateCentroidLatLon(false, true),
+                calculateCentroidLatLon(true, false),
+                criticalSetSize,
+                targetReplicas,
+                nodeGeo);
+      }
+    }
+    if (idealActives == null) {
+      idealActives = findClosestServers(centroid[0], centroid[1], targetReplicas, nodeGeo);
+    }
     // Leader-aware ordering: the member whose coordination traffic fans out to all peers (the
     // Raft/Paxos leader, inferred from the bandwidth profiler, never asked of the blackbox) is
     // retired last, so a multi-hop migration triggers a single election at the end.
@@ -677,8 +696,110 @@ public class XdnGeoDemandProfiler extends AbstractDemandProfile {
     return decision;
   }
 
-  // Demand-weighted centroid over total (read + write) demand per cell.
-  private double[] calculateCentroidLatLon() {
+  private static final int HOLD_PLACEMENT = -1;
+  private static final int MAX_INFERENCE_ATTEMPTS = 3;
+  private static final long INFERENCE_RETRY_MS = 60_000;
+  private static final long INFERENCE_REARM_MS = 600_000;
+  private int inferenceAttempts;
+  private long lastInferenceStartMs;
+
+  /**
+   * How many members a write of this service waits for, for coordination-aware placement: the
+   * latest confident inference if it matches the current size; {@link #HOLD_PLACEMENT} while one is
+   * running or due to be (re)started here; 0 when the question cannot be answered (not a
+   * cluster-mode service, or {@value #MAX_INFERENCE_ATTEMPTS} inconclusive runs), which falls back
+   * to the centroid rule. Inconclusive runs are retried every minute, and the whole budget re-arms
+   * after ten.
+   */
+  private synchronized int resolveCriticalSetSize(
+      Set<String> curActives, ReconfigurableAppInfo appInfo, long now) {
+    XdnCoordinationInference.Summary summary = XdnCoordinationInference.summary(this.name);
+    switch (summary.outcome()) {
+      case RUNNING:
+        return HOLD_PLACEMENT;
+      case NOT_APPLICABLE:
+        return 0;
+      case QUORUM:
+        if (summary.members() == curActives.size()) {
+          inferenceAttempts = 0;
+          return summary.quorum();
+        }
+        break; // measured at another size: measure again
+      default:
+        break;
+    }
+    if (inferenceAttempts >= MAX_INFERENCE_ATTEMPTS) {
+      if (now - lastInferenceStartMs < INFERENCE_REARM_MS) return 0;
+      inferenceAttempts = 0;
+    }
+    if (now - lastInferenceStartMs < INFERENCE_RETRY_MS) {
+      return HOLD_PLACEMENT;
+    }
+    Map<String, java.net.InetSocketAddress> addrs = appInfo.getAllActiveReplicas();
+    Map<String, String> frontends = new HashMap<>();
+    for (String id : curActives) {
+      java.net.InetSocketAddress a = addrs != null ? addrs.get(id) : null;
+      if (a == null) return 0;
+      String host = a.getAddress().getHostAddress();
+      frontends.put(
+          id,
+          (host.contains(":") ? "[" + host + "]" : host)
+              + ":"
+              + (a.getPort()
+                  + edu.umass.cs.reconfiguration.ReconfigurationConfig.getHTTPPortClearOffset()));
+    }
+    lastInferenceStartMs = now;
+    inferenceAttempts++;
+    try {
+      // This profile changes no placement while the run is in flight (see HOLD_PLACEMENT), so
+      // the run needs no epoch to watch.
+      XdnCoordinationInference.start(this.name, frontends, () -> 0, null);
+      LOGGER.log(
+          Level.INFO,
+          "XdnGeoDemandProfiler {0}: started coordination inference (attempt {1})",
+          new Object[] {this.name, inferenceAttempts});
+    } catch (RuntimeException e) {
+      LOGGER.log(
+          Level.INFO,
+          "XdnGeoDemandProfiler {0}: could not start coordination inference: {1}",
+          new Object[] {this.name, e.getMessage()});
+      // not an attempt at this service (another service's run holds the slot): retry soon
+      inferenceAttempts--;
+      lastInferenceStartMs = now - INFERENCE_RETRY_MS + 5_000;
+    }
+    return HOLD_PLACEMENT;
+  }
+
+  /**
+   * Coordination-aware target set: the {@code criticalSetSize} nodes closest to the write centroid
+   * (a write waits for that many members, so they should sit together near the clients that write),
+   * then the nodes closest to the read centroid for the remaining members. With {@code
+   * criticalSetSize >= numReplicas} every member follows the writes.
+   */
+  static Set<String> coordinationAwarePlacement(
+      double[] writeCentroid,
+      double[] readCentroid,
+      int criticalSetSize,
+      int numReplicas,
+      Map<String, Geolocation> nodeGeo) {
+    Set<String> placement =
+        new HashSet<>(
+            findClosestServers(
+                writeCentroid[0],
+                writeCentroid[1],
+                Math.min(Math.max(criticalSetSize, 0), numReplicas),
+                nodeGeo));
+    Map<String, Geolocation> remaining = new HashMap<>(nodeGeo);
+    remaining.keySet().removeAll(placement);
+    placement.addAll(
+        findClosestServers(
+            readCentroid[0], readCentroid[1], numReplicas - placement.size(), remaining));
+    return placement;
+  }
+
+  // Demand-weighted centroid over the chosen demand per cell (reads, writes, or both). A class
+  // with no demand at all falls back to the centroid of all demand.
+  private double[] calculateCentroidLatLon(boolean reads, boolean writes) {
     double totalWeight = 0;
     double weightedLatSum = 0;
     double weightedLonSum = 0;
@@ -686,7 +807,7 @@ public class XdnGeoDemandProfiler extends AbstractDemandProfile {
     try {
       for (Map.Entry<Integer, long[]> e : sparseGrid.entrySet()) {
         int idx = e.getKey();
-        long count = e.getValue()[READ] + e.getValue()[WRITE];
+        long count = (reads ? e.getValue()[READ] : 0) + (writes ? e.getValue()[WRITE] : 0);
         double lat = rowCenterToLat(idx / NUM_GRID_COLUMNS);
         double lon = colCenterToLon(idx % NUM_GRID_COLUMNS);
         totalWeight += count;
@@ -697,12 +818,12 @@ public class XdnGeoDemandProfiler extends AbstractDemandProfile {
       mapLock.unlock();
     }
     if (totalWeight == 0) {
-      return new double[] {0.0, 0.0};
+      return reads && writes ? new double[] {0.0, 0.0} : calculateCentroidLatLon(true, true);
     }
     return new double[] {weightedLatSum / totalWeight, weightedLonSum / totalWeight};
   }
 
-  private Set<String> findClosestServers(
+  private static Set<String> findClosestServers(
       double lat, double lon, int numClosest, Map<String, Geolocation> nodeGeo) {
     record ServerDistance(String id, double distance) {}
     List<ServerDistance> servers = new ArrayList<>(nodeGeo.size());
@@ -712,7 +833,9 @@ public class XdnGeoDemandProfiler extends AbstractDemandProfile {
       double dLon = g.longitude() - lon;
       servers.add(new ServerDistance(e.getKey(), dLat * dLat + dLon * dLon));
     }
-    servers.sort(Comparator.comparingDouble(ServerDistance::distance));
+    // ties resolve by id, so every call (and every reconfigurator) picks the same nodes
+    servers.sort(
+        Comparator.comparingDouble(ServerDistance::distance).thenComparing(ServerDistance::id));
     Set<String> result = new HashSet<>();
     for (int i = 0; i < numClosest && i < servers.size(); i++) {
       result.add(servers.get(i).id());

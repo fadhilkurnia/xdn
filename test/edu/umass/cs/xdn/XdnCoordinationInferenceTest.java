@@ -165,7 +165,11 @@ public class XdnCoordinationInferenceTest {
     startCluster(5, 3, 0);
     JSONObject result = infer(new JSONObject());
     assertEquals(3, result.getInt("quorum"), result.toString());
-    assertEquals(3, result.getInt("flipPoint")); // delaying 3 of the 4 peers is the first to shift
+    assertEquals(3, result.getInt("flipPoint"));
+    XdnCoordinationInference.Summary summary = XdnCoordinationInference.summary(SERVICE);
+    assertEquals(XdnCoordinationInference.Outcome.QUORUM, summary.outcome());
+    assertEquals(3, summary.quorum());
+    assertEquals(5, summary.members()); // delaying 3 of the 4 peers is the first to shift
     assertTrue(result.getBoolean("confident"));
     // baseline + all-peers + ceil(log2 4) bisections + both verifications with other peers
     assertEquals(6, result.getJSONArray("rounds").length());
@@ -195,6 +199,12 @@ public class XdnCoordinationInferenceTest {
     assertFalse(result.getBoolean("confident"));
     assertTrue(result.getString("note").contains("not interchangeable"));
     assertFalse(result.has("quorum"), "no quorum size may be claimed for such a service");
+    assertEquals(
+        XdnCoordinationInference.Outcome.INCONCLUSIVE,
+        XdnCoordinationInference.summary(SERVICE).outcome());
+    assertEquals(
+        XdnCoordinationInference.Outcome.NONE,
+        XdnCoordinationInference.summary("never-run").outcome());
   }
 
   @Test
