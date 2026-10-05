@@ -85,4 +85,19 @@ public class XdnBwProbeParserTest {
     String noise = "garbage line\nESTAB 0 0 broken\n\t bytes_acked:10 bytes_received:5\n";
     assertTrue(XdnBandwidthProfiler.parseSsOutput(noise).isEmpty());
   }
+
+  @Test
+  public void testEdgeWindowForgetsOldSamples() {
+    XdnBandwidthProfiler.Edge edge = new XdnBandwidthProfiler.Edge();
+    edge.slideWindow(1_000, 100, 10, 15_000);
+    edge.slideWindow(2_000, 0, 0, 15_000); // an idle poll keeps the earlier sample
+    edge.slideWindow(9_000, 50, 5, 15_000);
+    assertEquals(150, edge.txWindowBytes);
+    assertEquals(15, edge.rxWindowBytes);
+    edge.slideWindow(16_000, 0, 0, 15_000); // the t=1000 sample is now a full window old
+    assertEquals(50, edge.txWindowBytes);
+    assertEquals(5, edge.rxWindowBytes);
+    edge.slideWindow(60_000, 0, 0, 15_000);
+    assertEquals(0, edge.txWindowBytes);
+  }
 }

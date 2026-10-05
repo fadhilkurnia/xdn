@@ -691,6 +691,15 @@ public class ReconfigurationConfig {
         XDN_CLUSTER_BW_POLL_INTERVAL_MS(1000L),
 
         /**
+         * Trailing window (ms) over which the bandwidth profiler also reports per-edge byte
+         * counts (txWindowBytes/rxWindowBytes). The reconfigurator infers a cluster's
+         * coordinator from these, not from the lifetime totals, so the answer follows a
+         * leader change or a relocation within one window.
+         * TODO: this should be specific to XDN, and not Gigapaxos config.
+         */
+        XDN_CLUSTER_BW_WINDOW_MS(15_000L),
+
+        /**
          * A flag to enable/disable batching in HttpActiveReplica.
          */
         HTTP_AR_FRONTEND_BATCH_ENABLED(false),

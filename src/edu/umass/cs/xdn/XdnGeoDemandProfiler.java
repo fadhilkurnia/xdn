@@ -742,18 +742,18 @@ public class XdnGeoDemandProfiler extends AbstractDemandProfile {
 
   /**
    * Infers which current member coordinates the cluster from XDN's bandwidth profiler: for each
-   * active, fetch its replica-info and sum the bytes it sent to {@code replica-*} peers. In a
-   * leader-based protocol one member's fan-out dwarfs the others' (it replicates every write to
-   * every peer); return it when it is at least 2x the runner-up, else null (no clear leader, or
-   * profiling unavailable). Blocking HTTP with short timeouts; called at most once per 10 s.
+   * active, fetch its replica-info and score its recent fan-out to the {@code replica-*} peers (see
+   * {@link #recentFanOut}). In a leader-based protocol one member's fan-out dwarfs the others' (it
+   * replicates every write to every peer); return it when it is at least 2x the runner-up, else
+   * null (no clear leader, or profiling unavailable). Blocking HTTP with short timeouts; called at
+   * most once per 10 s.
    */
   private String inferCoordinatorByTraffic(Set<String> curActives, ReconfigurableAppInfo appInfo) {
     long now = System.currentTimeMillis();
     synchronized (this) {
       if (now - cachedCoordinatorAtMs < COORDINATOR_CACHE_MS) return cachedCoordinator;
     }
-    String best = null;
-    long bestScore = -1, secondScore = -1;
+    Map<String, Long> fanOut = new HashMap<>();
     Map<String, java.net.InetSocketAddress> addrs = appInfo.getAllActiveReplicas();
     for (String id : curActives) {
       java.net.InetSocketAddress a = addrs != null ? addrs.get(id) : null;
@@ -776,18 +776,65 @@ public class XdnGeoDemandProfiler extends AbstractDemandProfile {
         java.net.http.HttpResponse<String> resp =
             HTTP.send(req, java.net.http.HttpResponse.BodyHandlers.ofString());
         if (resp.statusCode() == 200) {
-          JSONObject info = new JSONObject(resp.body());
-          JSONObject bw = info.optJSONObject("bandwidth");
-          org.json.JSONArray edges = bw != null ? bw.optJSONArray("edges") : null;
-          score = 0;
-          for (int i = 0; edges != null && i < edges.length(); i++) {
-            JSONObject e = edges.getJSONObject(i);
-            if (e.optString("peer", "").startsWith("replica-")) score += e.optLong("txBytes", 0);
-          }
+          score =
+              recentFanOut(
+                  new JSONObject(resp.body()).optJSONObject("bandwidth"), curActives.size() - 1);
         }
       } catch (Exception e) {
         LOGGER.log(Level.FINE, "coordinator inference: {0} unavailable: {1}", new Object[] {id, e});
       }
+      fanOut.put(id, score);
+    }
+    String inferred = dominantSender(fanOut);
+    LOGGER.log(
+        Level.INFO,
+        "XdnGeoDemandProfiler {0}: inferred coordinator {1} (recent fan-out {2})",
+        new Object[] {this.name, inferred, fanOut});
+    synchronized (this) {
+      cachedCoordinator = inferred;
+      cachedCoordinatorAtMs = now;
+    }
+    return inferred;
+  }
+
+  /**
+   * Bytes a member recently sent to the peer it addressed least, from the {@code bandwidth} section
+   * of its replica-info; zero unless it sent to all {@code expectedPeers} other members. A
+   * coordinator replicates to every peer, so its weakest link is still heavy. Summing the links
+   * instead would also rank a relay highly: a member that forwards client requests to the leader
+   * (an application pinned to a former leader does this) sends as many bytes as the leader does,
+   * but all of them to one peer.
+   *
+   * <p>Uses the profiler's trailing window ({@code txWindowBytes}), because the lifetime totals
+   * remember history: a member that led earlier, or whose container outlived its relocated peers
+   * (their counters restart at zero), keeps a large total long after it stopped coordinating. Falls
+   * back to the lifetime {@code txBytes} for replicas that predate the window.
+   */
+  static long recentFanOut(JSONObject bandwidth, int expectedPeers) {
+    org.json.JSONArray edges = bandwidth != null ? bandwidth.optJSONArray("edges") : null;
+    long weakest = Long.MAX_VALUE;
+    int peers = 0;
+    for (int i = 0; edges != null && i < edges.length(); i++) {
+      JSONObject e = edges.optJSONObject(i);
+      if (e == null || !e.optString("peer", "").startsWith("replica-")) continue;
+      long sent = e.has("txWindowBytes") ? e.optLong("txWindowBytes", 0) : e.optLong("txBytes", 0);
+      weakest = Math.min(weakest, sent);
+      peers++;
+    }
+    return peers > 0 && peers >= expectedPeers ? weakest : 0;
+  }
+
+  /**
+   * The member whose fan-out is at least twice every other member's, or null when no member
+   * dominates (leaderless or idle cluster, or too few members answered).
+   */
+  static String dominantSender(Map<String, Long> fanOut) {
+    String best = null;
+    long bestScore = -1;
+    long secondScore = -1;
+    // sorted keys: a tie between equal scores resolves the same way on every call
+    for (String id : new java.util.TreeSet<>(fanOut.keySet())) {
+      long score = fanOut.get(id);
       if (score > bestScore) {
         secondScore = bestScore;
         bestScore = score;
@@ -796,16 +843,7 @@ public class XdnGeoDemandProfiler extends AbstractDemandProfile {
         secondScore = score;
       }
     }
-    String inferred = (bestScore > 0 && bestScore >= 2 * Math.max(secondScore, 0)) ? best : null;
-    LOGGER.log(
-        Level.INFO,
-        "XdnGeoDemandProfiler {0}: inferred coordinator {1} (fan-out {2} vs runner-up {3})",
-        new Object[] {this.name, inferred, bestScore, secondScore});
-    synchronized (this) {
-      cachedCoordinator = inferred;
-      cachedCoordinatorAtMs = now;
-    }
-    return inferred;
+    return (bestScore > 0 && bestScore >= 2 * Math.max(secondScore, 0)) ? best : null;
   }
 
   /**

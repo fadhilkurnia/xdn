@@ -1,10 +1,13 @@
 package edu.umass.cs.xdn;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 
 import edu.umass.cs.nio.interfaces.Geolocation;
 import java.util.Map;
 import java.util.Set;
+import org.json.JSONArray;
+import org.json.JSONObject;
 import org.junit.jupiter.api.Test;
 
 /** Rolling-relocation stepping used by XdnGeoDemandProfiler for demand-driven placement. */
@@ -65,5 +68,62 @@ public class XdnGeoPlacementSteppingTest {
         Set.of("4", "5", "6"),
         XdnGeoDemandProfiler.limitPlacementChanges(
             Set.of("1", "2", "3"), Set.of("4", "5", "6"), WEST, GEO, 0));
+  }
+
+  /** A replica-info bandwidth section: {peer, lifetime tx, window tx (-1 = not reported)}... */
+  private static JSONObject bandwidth(Object... edges) throws Exception {
+    JSONArray array = new JSONArray();
+    for (int i = 0; i < edges.length; i += 3) {
+      JSONObject edge = new JSONObject().put("peer", edges[i]).put("txBytes", edges[i + 1]);
+      if ((int) edges[i + 2] >= 0) edge.put("txWindowBytes", edges[i + 2]);
+      array.put(edge);
+    }
+    return new JSONObject().put("edges", array);
+  }
+
+  @Test
+  public void recentFanOutPrefersTheWindowOverLifetimeTotals() throws Exception {
+    // client bytes never count; the window wins over the lifetime total when reported
+    assertEquals(
+        500,
+        XdnGeoDemandProfiler.recentFanOut(
+            bandwidth("replica-1", 8_000_000, 500, "client", 9_000_000, 9_000_000), 1));
+    assertEquals(0, XdnGeoDemandProfiler.recentFanOut(bandwidth("replica-1", 8_000_000, 0), 1));
+    // a replica that predates the window still reports only lifetime totals
+    assertEquals(
+        8_000_000, XdnGeoDemandProfiler.recentFanOut(bandwidth("replica-1", 8_000_000, -1), 1));
+    assertEquals(0, XdnGeoDemandProfiler.recentFanOut(null, 2));
+  }
+
+  @Test
+  public void recentFanOutIsTheWeakestPeerLink() throws Exception {
+    // measured on the Utah pod, rqlite under write load: the leader replicates to both peers,
+    // while a follower relaying an application's requests sends even more, all to the leader
+    long leader =
+        XdnGeoDemandProfiler.recentFanOut(
+            bandwidth("replica-0", 0, 261_025, "replica-1", 0, 138_746, "client", 0, 63_196), 2);
+    long relay =
+        XdnGeoDemandProfiler.recentFanOut(bandwidth("replica-2", 0, 296_845, "replica-1", 0, 0), 2);
+    long follower = XdnGeoDemandProfiler.recentFanOut(bandwidth("replica-2", 0, 53_486), 2);
+    assertEquals(138_746, leader);
+    assertEquals(0, relay);
+    assertEquals(0, follower); // never addressed its other peer at all
+    assertEquals(
+        "5", XdnGeoDemandProfiler.dominantSender(Map.of("3", relay, "4", follower, "5", leader)));
+  }
+
+  @Test
+  public void dominantSenderNeedsTwiceTheRunnerUp() {
+    // measured on the Utah pod after a relocation: lifetime totals hid the leader (8.2 MB vs
+    // 4.5 MB is under 2x), a 12 s window showed it plainly (1.31 MB vs 0.44 MB)
+    assertNull(
+        XdnGeoDemandProfiler.dominantSender(
+            Map.of("1", 2_164_456L, "2", 8_195_394L, "3", 4_452_114L)));
+    assertEquals(
+        "2",
+        XdnGeoDemandProfiler.dominantSender(Map.of("1", 131_976L, "2", 1_312_299L, "3", 442_780L)));
+    assertNull(XdnGeoDemandProfiler.dominantSender(Map.of("1", 0L, "2", 0L, "3", 0L)));
+    assertNull(XdnGeoDemandProfiler.dominantSender(Map.of("1", -1L, "2", -1L)));
+    assertNull(XdnGeoDemandProfiler.dominantSender(Map.of()));
   }
 }

@@ -4,6 +4,7 @@ import edu.umass.cs.reconfiguration.ReconfigurationConfig;
 import edu.umass.cs.utils.Config;
 import edu.umass.cs.xdn.utils.Shell;
 import edu.umass.cs.xdn.utils.ShellOutput;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -59,6 +60,29 @@ public class XdnBandwidthProfiler {
     volatile long rxBytes;
     volatile double txRateBps;
     volatile double rxRateBps;
+    // Bytes within the trailing window (XDN_CLUSTER_BW_WINDOW_MS). Unlike the lifetime totals,
+    // these forget history (an earlier leadership, a past burst), so they describe who talks NOW.
+    volatile long txWindowBytes;
+    volatile long rxWindowBytes;
+    final ArrayDeque<long[]> window = new ArrayDeque<>(); // {pollMs, tx, rx}; poll-thread only
+
+    /** Records this poll's deltas and re-sums the samples still inside the window. */
+    void slideWindow(long nowMs, long txDelta, long rxDelta, long windowMs) {
+      if (txDelta != 0 || rxDelta != 0) {
+        window.addLast(new long[] {nowMs, txDelta, rxDelta});
+      }
+      while (!window.isEmpty() && nowMs - window.peekFirst()[0] >= windowMs) {
+        window.removeFirst();
+      }
+      long tx = 0;
+      long rx = 0;
+      for (long[] sample : window) {
+        tx += sample[1];
+        rx += sample[2];
+      }
+      txWindowBytes = tx;
+      rxWindowBytes = rx;
+    }
   }
 
   /** Parsed row of {@code ss -tinH}: one established connection with cumulative counters. */
@@ -140,16 +164,23 @@ public class XdnBandwidthProfiler {
         o.put("rxBytes", edge.rxBytes);
         o.put("txRateBps", Math.round(edge.txRateBps));
         o.put("rxRateBps", Math.round(edge.rxRateBps));
+        o.put("txWindowBytes", edge.txWindowBytes);
+        o.put("rxWindowBytes", edge.rxWindowBytes);
         edges.put(o);
       }
       JSONObject result = new JSONObject();
       result.put("edges", edges);
       result.put("sampledAt", st.lastPollMs);
+      result.put("windowMs", windowMs());
       return result;
     } catch (JSONException e) {
       logger.log(Level.WARNING, "failed to serialize bandwidth snapshot: " + e);
       return null;
     }
+  }
+
+  private static long windowMs() {
+    return Config.getGlobalLong(ReconfigurationConfig.RC.XDN_CLUSTER_BW_WINDOW_MS);
   }
 
   private void pollAll() {
@@ -206,6 +237,11 @@ public class XdnBandwidthProfiler {
     long intervalMs = st.lastPollMs > 0 ? Math.max(1, now - st.lastPollMs) : 0;
     Map<String, long[]> deltaByPeer = new HashMap<>(); // label -> {txDelta, rxDelta}
     for (SsConn conn : conns) {
+      if (conn.localAddr().equals(conn.peerAddr())) {
+        // A member dialing its own overlay address (Cassandra does) never leaves the
+        // namespace; counting it would inflate this replica's fan-out with a self edge.
+        continue;
+      }
       String label =
           classifyPeer(
               conn.peerAddr(), conn.localPort(), conn.peerPort(), st.entryPort, st.ipToReplica);
@@ -243,11 +279,15 @@ public class XdnBandwidthProfiler {
       }
     }
     // An edge with no connections this poll has zero current rate.
+    long windowMs = windowMs();
     for (Map.Entry<String, Edge> e : st.edges.entrySet()) {
-      if (!deltaByPeer.containsKey(e.getKey())) {
+      long[] delta = deltaByPeer.get(e.getKey());
+      if (delta == null) {
         e.getValue().txRateBps = 0;
         e.getValue().rxRateBps = 0;
       }
+      e.getValue()
+          .slideWindow(now, delta != null ? delta[0] : 0, delta != null ? delta[1] : 0, windowMs);
     }
     st.lastPollMs = now;
   }
