@@ -1,0 +1,23 @@
+# Cassandra behind the uniform HTTP KV shim with QUORUM writes and ONE reads: a write waits
+# for one peer, a read is served by the local member alone. The shape coordination-aware
+# placement is meant for (writes coordinate, reads do not).
+#
+# Build first:  docker build -t xdn-cassandra-cluster:test services/cassandra-cluster/
+#               docker build -t xdn-cassandra-http:test services/cassandra-http/
+# Launch:       xdn cluster launch casskv -f services/cassandra-http-cluster-localread.yaml
+mode: cluster
+peer_port: 7000               # gossip/streaming port; CQL is 9042 inside the netns
+num_replicas: 3
+stop_grace_seconds: 5
+state: cassandra:/var/lib/cassandra/
+components:
+  - cassandra:
+      image: xdn-cassandra-cluster:test
+      stateful: true
+      expose: 9042
+  - frontend:
+      image: xdn-cassandra-http:test
+      port: 8080
+      entry: true
+      environments:
+        - XDN_CASS_READ_CL: "ONE"

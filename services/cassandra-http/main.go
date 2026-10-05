@@ -4,7 +4,7 @@
 //
 //	GET  /            -> 200 once the local node coordinates queries
 //	PUT  /kv/{key}    -> QUORUM write via the local node as coordinator
-//	GET  /kv/{key}    -> QUORUM read via the local node as coordinator
+//	GET  /kv/{key}    -> QUORUM read via the local node as coordinator (XDN_CASS_READ_CL=ONE: local read)
 //
 // The session is pinned to 127.0.0.1 with host lookup disabled so the LOCAL
 // member is always the coordinator; every request then fans out to the
@@ -38,6 +38,12 @@ func connect() *gocql.Session {
 		c.Port = 9042
 		c.Consistency = gocql.Quorum
 		c.DisableInitialHostLookup = true
+		// Stay pinned for the life of the session: without this, the driver learns the
+		// other members from topology/status events (a relocated member rejoining is
+		// enough) and starts round-robining queries across them, so the coordinator is
+		// no longer the local member.
+		c.Events.DisableTopologyEvents = true
+		c.Events.DisableNodeStatusEvents = true
 		c.Timeout = 10 * time.Second
 		c.ConnectTimeout = 5 * time.Second
 		s, err := c.CreateSession()
@@ -58,6 +64,12 @@ func connect() *gocql.Session {
 
 func main() {
 	self := os.Getenv("XDN_CLUSTER_SELF")
+	// Reads default to QUORUM like writes; XDN_CASS_READ_CL=ONE serves them from one
+	// replica (the local member, as the pinned coordinator) without waiting on peers.
+	readCL := gocql.Quorum
+	if strings.EqualFold(os.Getenv("XDN_CASS_READ_CL"), "ONE") {
+		readCL = gocql.One
+	}
 	var mu sync.Mutex
 	var session *gocql.Session
 	go func() {
@@ -83,7 +95,7 @@ func main() {
 		switch r.Method {
 		case http.MethodGet:
 			var v []byte
-			err := s.Query("SELECT v FROM bw.kv WHERE k=?", key).Scan(&v)
+			err := s.Query("SELECT v FROM bw.kv WHERE k=?", key).Consistency(readCL).Scan(&v)
 			if err == gocql.ErrNotFound {
 				http.Error(w, "not found", http.StatusNotFound)
 				return
