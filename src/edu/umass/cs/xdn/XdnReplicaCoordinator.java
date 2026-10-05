@@ -1008,6 +1008,7 @@ public class XdnReplicaCoordinator<NodeIDType> extends AbstractReplicaCoordinato
     if (coordinator instanceof StatefulClusterReplicaCoordinator<NodeIDType>
         && this.xdnGigapaxosApp != null) {
       request.setBandwidth(this.xdnGigapaxosApp.getBandwidthSnapshot(serviceName));
+      request.setClusterReplica(this.xdnGigapaxosApp.getClusterReplicaName(serviceName));
       request.setLatency(
           this.clusterLatencyWindows
               .computeIfAbsent(serviceName, k -> new XdnLatencyWindow())

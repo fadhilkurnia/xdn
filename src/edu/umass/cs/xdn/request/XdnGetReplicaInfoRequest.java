@@ -34,6 +34,7 @@ public class XdnGetReplicaInfoRequest extends XdnRequest implements ClientReques
   List<RequestMatcher> requestBehaviors;
   JSONObject bandwidth; // per-peer traffic edges for profiled cluster services
   JSONObject latency; // recent read/write latencies for cluster services
+  String clusterReplica; // this node's member name (replica-N) for cluster services
   long latencyWindowMs = DEFAULT_LATENCY_WINDOW_MS; // request-side: how far back latency looks
 
   public static final long DEFAULT_LATENCY_WINDOW_MS = 10_000;
@@ -113,6 +114,10 @@ public class XdnGetReplicaInfoRequest extends XdnRequest implements ClientReques
 
   public void setRequestBehaviors(List<RequestMatcher> requestBehaviors) {
     this.requestBehaviors = requestBehaviors;
+  }
+
+  public void setClusterReplica(String clusterReplica) {
+    this.clusterReplica = clusterReplica;
   }
 
   public void setLatency(JSONObject latency) {
@@ -222,6 +227,9 @@ public class XdnGetReplicaInfoRequest extends XdnRequest implements ClientReques
 
       if (this.bandwidth != null) {
         json.put("bandwidth", this.bandwidth);
+      }
+      if (this.clusterReplica != null) {
+        json.put("clusterReplica", this.clusterReplica);
       }
       if (this.latency != null) {
         json.put("latency", this.latency);

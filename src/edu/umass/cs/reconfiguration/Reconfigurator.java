@@ -4101,6 +4101,44 @@ public class Reconfigurator<NodeIDType> implements
     }
 
     @Override
+    public String startServiceInference(String serviceName, String paramsJson) {
+        ReconfigurationRecord<NodeIDType> record =
+                this.DB.getReconfigurationRecord(serviceName);
+        if (record == null || record.getActiveReplicas() == null || record.isDeletePending()) {
+            throw new IllegalArgumentException("No state found for name=" + serviceName);
+        }
+        if (!record.isReady()) {
+            // never perturb a member while its placement is changing
+            throw new IllegalStateException(serviceName + " is being reconfigured; retry later");
+        }
+        java.util.Map<String, String> frontends = new java.util.HashMap<String, String>();
+        for (NodeIDType node : record.getActiveReplicas()) {
+            InetSocketAddress address = this.consistentNodeConfig.getNodeSocketAddress(node);
+            String host = address.getAddress().getHostAddress();
+            frontends.put(node.toString(), (host.contains(":") ? "[" + host + "]" : host) + ":"
+                    + ReconfigurationConfig.getAdvertisedHTTPPort(address.getPort()));
+        }
+        try {
+            org.json.JSONObject params = paramsJson == null || paramsJson.isBlank()
+                    ? new org.json.JSONObject() : new org.json.JSONObject(paramsJson);
+            return edu.umass.cs.xdn.XdnCoordinationInference.start(serviceName, frontends, () -> {
+                ReconfigurationRecord<NodeIDType> current =
+                        this.DB.getReconfigurationRecord(serviceName);
+                return current != null ? current.getEpoch() : -1;
+            }, params).toString();
+        } catch (org.json.JSONException e) {
+            throw new IllegalArgumentException("invalid parameters: " + e.getMessage());
+        }
+    }
+
+    @Override
+    public String getServiceInferenceJson(String serviceName) {
+        org.json.JSONObject status =
+                edu.umass.cs.xdn.XdnCoordinationInference.status(serviceName);
+        return status != null ? status.toString() : null;
+    }
+
+    @Override
     public String getNodeLocationsJson() {
         // The candidate pool is every node with a CONFIGURED geolocation (cheap
         // static config; no running instance needed). A node is "active" if it is

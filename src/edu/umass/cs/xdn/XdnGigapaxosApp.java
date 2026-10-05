@@ -3543,6 +3543,24 @@ public class XdnGigapaxosApp
     return this.bandwidthProfiler.snapshot(serviceName);
   }
 
+  /**
+   * The overlay name ({@code replica-N}) of this node's member of a cluster-mode service, or null
+   * when this node hosts no such member.
+   */
+  public String getClusterReplicaName(String serviceName) {
+    ServiceInstance service = this.services.get(serviceName);
+    Map<String, Integer> ordinals = service != null ? service.property.getOrdinalMap() : null;
+    if (ordinals == null) {
+      return null;
+    }
+    for (Map.Entry<String, Integer> e : ordinals.entrySet()) {
+      if (e.getKey().equalsIgnoreCase(this.myNodeId)) {
+        return "replica-" + e.getValue();
+      }
+    }
+    return null;
+  }
+
   /** This node's latency perturber for cluster-mode services (see {@link XdnLatencyPerturber}). */
   public XdnLatencyPerturber getLatencyPerturber() {
     return this.latencyPerturber;

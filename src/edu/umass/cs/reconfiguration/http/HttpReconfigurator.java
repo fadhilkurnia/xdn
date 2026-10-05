@@ -756,6 +756,18 @@ public class HttpReconfigurator {
                 return;
             }
 
+            // Coordination inference of a cluster-mode service (how many members a write
+            // waits for). POST starts a run in the background, GET reads the latest run.
+            //  POST /api/v2/services/{serviceName}/inference   (optional JSON body: anchor,
+            //                                                   deltaMs, minSamples, roundTimeoutMs)
+            //  GET  /api/v2/services/{serviceName}/inference
+            Matcher inferenceMatcher = INFERENCE_PATTERN.matcher(path);
+            if (inferenceMatcher.matches()) {
+                handleHttpInference(ctx, httpRequest.method(), inferenceMatcher.group(1),
+                        httpContent.content().toString(StandardCharsets.UTF_8));
+                return;
+            }
+
             // Parses and handles SetCoordinatorNodeRequest (for Paxos and PrimaryBackup)
             //  PUT /api/v2/services/{serviceName}/coordinator
             Pattern scnrPattern = Pattern.compile("^/api/v2/services/[a-zA-Z0-9_-]+/coordinator$");
@@ -1061,6 +1073,44 @@ public class HttpReconfigurator {
             }
             this.writeJsonResponse(
                     crp.toString(), crp.isFailed() ? failureStatus : successStatus, ctx);
+        }
+
+        private static final Pattern INFERENCE_PATTERN =
+                Pattern.compile("^/api/v2/services/([a-zA-Z0-9_-]+)/inference$");
+
+        private void handleHttpInference(ChannelHandlerContext ctx, HttpMethod method,
+                                         String serviceName, String body) {
+            try {
+                if (HttpMethod.POST.equals(method)) {
+                    this.writeJsonResponse(
+                            this.rcFunctions.startServiceInference(serviceName, body),
+                            HttpResponseStatus.ACCEPTED, ctx);
+                } else if (HttpMethod.GET.equals(method)) {
+                    String status = this.rcFunctions.getServiceInferenceJson(serviceName);
+                    if (status == null) {
+                        this.writeJsonResponse(inferenceError("no inference was run for "
+                                + serviceName), HttpResponseStatus.NOT_FOUND, ctx);
+                    } else {
+                        this.writeJsonResponse(status, ctx);
+                    }
+                } else {
+                    this.writeJsonResponse(inferenceError("use GET or POST"),
+                            HttpResponseStatus.METHOD_NOT_ALLOWED, ctx);
+                }
+            } catch (IllegalArgumentException e) {
+                this.writeJsonResponse(inferenceError(e.getMessage()), BAD_REQUEST, ctx);
+            } catch (IllegalStateException e) {
+                this.writeJsonResponse(
+                        inferenceError(e.getMessage()), HttpResponseStatus.CONFLICT, ctx);
+            }
+        }
+
+        private static String inferenceError(String message) {
+            try {
+                return new JSONObject().put("error", String.valueOf(message)).toString();
+            } catch (JSONException e) {
+                return "{}";
+            }
         }
 
         private void writeBadRequestResponse(ChannelHandlerContext ctx, String errMessage) {

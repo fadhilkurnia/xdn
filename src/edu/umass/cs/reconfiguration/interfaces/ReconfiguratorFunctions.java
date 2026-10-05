@@ -58,6 +58,31 @@ public interface ReconfiguratorFunctions {
 	public String getNodeLocationsJson();
 
 	/**
+	 * Starts a coordination inference of a cluster-mode service (how many
+	 * members a write waits for), run in the background against the service's
+	 * active replicas.
+	 *
+	 * @param serviceName service name
+	 * @param paramsJson optional JSON object of parameters, may be null or empty
+	 * @return the run's initial status as a JSON object string
+	 * @throws IllegalArgumentException unknown service or bad parameter
+	 * @throws IllegalStateException the service is being reconfigured, or an
+	 *         inference is already running
+	 */
+	public default String startServiceInference(String serviceName, String paramsJson) {
+		throw new IllegalStateException("coordination inference is not supported");
+	}
+
+	/**
+	 * @param serviceName service name
+	 * @return status or result of the latest coordination inference of the
+	 *         service as a JSON object string, or null if none was run.
+	 */
+	public default String getServiceInferenceJson(String serviceName) {
+		return null;
+	}
+
+	/**
 	 * Fire-and-forget submit of a server reconfiguration (e.g. an active-node-config
 	 * change that adds/removes an ActiveReplica) into the reconfigurator's own
 	 * processing pipeline -- the protocol-task path that dispatches the handler AND
