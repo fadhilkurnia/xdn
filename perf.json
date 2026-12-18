@@ -991,5 +991,109 @@
    "fsync_avg_ms": 0.355,
    "cpu_loops_per_500ms": 5423189
   }
+ },
+ {
+  "date": "2026-12-18",
+  "timestamp": "2026-12-18T14:02:02.287296+00:00",
+  "head_sha": "20a946cbc4e53c072416586a5705b4e5067e3cbf",
+  "base_sha": "c298a96a0205008b2ce19e2824b7ebdb7e4a2524",
+  "head": {
+   "perfcatalog": {
+    "p50_ms": 0.94,
+    "p99_ms": 3.68,
+    "max_tput_rps": 2332.8,
+    "rounds": {
+     "p50": 3,
+     "tput": 1
+    },
+    "errors": [],
+    "flow": {
+     "client_p50_ms": 0.974,
+     "requests": 26590,
+     "stages_p50_ms": {
+      "acquire": 0.0,
+      "callback": 0.789,
+      "container": 0.29,
+      "copyreq": 0.0,
+      "proxy": 0.29,
+      "respwait": 0.195,
+      "write": 0.078
+     }
+    }
+   },
+   "perfcatalognd": {
+    "p50_ms": null,
+    "p99_ms": null,
+    "max_tput_rps": null,
+    "rounds": {
+     "p50": 0,
+     "tput": 0
+    },
+    "errors": [
+     "Command 'XDN_CONTROL_PLANE=localhost /home/runner/work/xdn/xdn/head/bin/xdn launch perfcatalognd --image=fadhilkurnia/xdn-bookcatalog-nd --state=/app/data/ --consistency=linearizability --deterministic=false --env ENABLE_WAL=true' returned non-zero exit status 1.",
+     "Command 'XDN_CONTROL_PLANE=localhost /home/runner/work/xdn/xdn/head/bin/xdn launch perfcatalognd --image=fadhilkurnia/xdn-bookcatalog-nd --state=/app/data/ --consistency=linearizability --deterministic=false --env ENABLE_WAL=true' returned non-zero exit status 1.",
+     "Command 'XDN_CONTROL_PLANE=localhost /home/runner/work/xdn/xdn/head/bin/xdn launch perfcatalognd --image=fadhilkurnia/xdn-bookcatalog-nd --state=/app/data/ --consistency=linearizability --deterministic=false --env ENABLE_WAL=true' returned non-zero exit status 1."
+    ],
+    "flow": null
+   }
+  },
+  "base": {
+   "perfcatalog": {
+    "p50_ms": 0.94,
+    "p99_ms": 3.71,
+    "max_tput_rps": 1022.5,
+    "rounds": {
+     "p50": 3,
+     "tput": 1
+    },
+    "errors": [],
+    "flow": {
+     "client_p50_ms": 0.961,
+     "requests": 26659,
+     "stages_p50_ms": {
+      "acquire": 0.0,
+      "callback": 0.778,
+      "container": 0.29,
+      "copyreq": 0.0,
+      "proxy": 0.29,
+      "respwait": 0.193,
+      "write": 0.078
+     }
+    }
+   },
+   "perfcatalognd": {
+    "p50_ms": null,
+    "p99_ms": null,
+    "max_tput_rps": null,
+    "rounds": {
+     "p50": 0,
+     "tput": 0
+    },
+    "errors": [
+     "Command 'XDN_CONTROL_PLANE=localhost /home/runner/work/xdn/xdn/base/bin/xdn launch perfcatalognd --image=fadhilkurnia/xdn-bookcatalog-nd --state=/app/data/ --consistency=linearizability --deterministic=false --env ENABLE_WAL=true' returned non-zero exit status 1.",
+     "Command 'XDN_CONTROL_PLANE=localhost /home/runner/work/xdn/xdn/base/bin/xdn launch perfcatalognd --image=fadhilkurnia/xdn-bookcatalog-nd --state=/app/data/ --consistency=linearizability --deterministic=false --env ENABLE_WAL=true' returned non-zero exit status 1.",
+     "Command 'XDN_CONTROL_PLANE=localhost /home/runner/work/xdn/xdn/base/bin/xdn launch perfcatalognd --image=fadhilkurnia/xdn-bookcatalog-nd --state=/app/data/ --consistency=linearizability --deterministic=false --env ENABLE_WAL=true' returned non-zero exit status 1."
+    ],
+    "flow": null
+   }
+  },
+  "delta_pct": {
+   "perfcatalog": {
+    "p50_pct": 0.0,
+    "p99_pct": -0.8,
+    "tput_pct": 128.1
+   },
+   "perfcatalognd": {
+    "p50_pct": null,
+    "p99_pct": null,
+    "tput_pct": null
+   }
+  },
+  "regression": false,
+  "regressions": [],
+  "calibration": {
+   "fsync_avg_ms": 0.206,
+   "cpu_loops_per_500ms": 10601177
+  }
  }
 ]
