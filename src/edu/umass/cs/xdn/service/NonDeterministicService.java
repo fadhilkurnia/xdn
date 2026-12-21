@@ -330,7 +330,7 @@ public class NonDeterministicService {
         String.format("%s%d", ServiceProperty.XDN_EPOCH_FINAL_STATE_PREFIX, epoch);
 
     java.io.File archive = new java.io.File(finalStatePath);
-    int maxInlineBytes = 62500; // ~500 KB
+    int maxInlineBytes = 62500; // 62.5 KB (500 kbit)
 
     if (archive.length() <= maxInlineBytes) {
       try {

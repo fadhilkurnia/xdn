@@ -10,7 +10,9 @@ import edu.umass.cs.nio.interfaces.Geolocation;
 import edu.umass.cs.reconfiguration.reconfigurationutils.RequestParseException;
 import edu.umass.cs.utils.Config;
 import edu.umass.cs.xdn.XdnGigapaxosApp;
+import edu.umass.cs.xdn.interfaces.behavior.RequestBehaviorType;
 import edu.umass.cs.xdn.proto.XdnHttpRequestProto;
+import edu.umass.cs.xdn.service.RequestMatcher;
 import io.netty.buffer.Unpooled;
 import io.netty.handler.codec.http.*;
 import java.nio.charset.StandardCharsets;
@@ -778,6 +780,31 @@ public class XdnHttpRequestTest {
     assertNotNull(geo);
     assertEquals(42.3736, geo.latitude(), 1e-9);
     assertEquals(-71.1097, geo.longitude(), 1e-9);
+  }
+
+  @Test
+  public void testIsWrite_LongestPrefixWins() {
+    List<RequestMatcher> matchers =
+        List.of(
+            new RequestMatcher(null, "/", List.of("GET"), RequestBehaviorType.READ_ONLY),
+            new RequestMatcher(null, "/", List.of("POST"), RequestBehaviorType.READ_MODIFY_WRITE),
+            new RequestMatcher(null, "/search", List.of("POST"), RequestBehaviorType.READ_ONLY),
+            new RequestMatcher(
+                null, "/visit", List.of("GET"), RequestBehaviorType.READ_MODIFY_WRITE));
+
+    assertFalse(helpIsWrite(HttpMethod.GET, "/books", matchers));
+    assertTrue(helpIsWrite(HttpMethod.GET, "/visit", matchers));
+    assertTrue(helpIsWrite(HttpMethod.POST, "/books", matchers));
+    assertFalse(helpIsWrite(HttpMethod.POST, "/search", matchers));
+    assertTrue(helpIsWrite(HttpMethod.DELETE, "/books", matchers)); // matches nothing
+  }
+
+  private static boolean helpIsWrite(HttpMethod method, String uri, List<RequestMatcher> matchers) {
+    HttpRequest request = new DefaultHttpRequest(HttpVersion.HTTP_1_1, method, uri);
+    request.headers().set("XDN", "dummyservice");
+    XdnHttpRequest httpRequest = new XdnHttpRequest(request, helpCreateDummyHttpContent(8));
+    httpRequest.setRequestMatchers(matchers);
+    return httpRequest.isWrite();
   }
 
   private static HttpRequest helpCreateDummyHttpRequest() {
