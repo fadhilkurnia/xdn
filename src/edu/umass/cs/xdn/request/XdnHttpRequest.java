@@ -401,6 +401,32 @@ public class XdnHttpRequest extends XdnRequest
     this.behaviors = null;
   }
 
+  /**
+   * Whether this request may change state. Among the matchers for its method, only those with the
+   * longest matching path prefix count. It is a read only if they say read_only and none of them
+   * says it writes. A request that matches nothing is a write.
+   */
+  public boolean isWrite() {
+    int longest = 0;
+    Set<RequestBehaviorType> types = new HashSet<>();
+    for (RequestMatcher matcher : this.requestMatchers) {
+      String prefix = matcher.getPathPrefix();
+      if (prefix.length() < longest
+          || !matcher.getHttpMethods().contains(this.httpRequest.method().name())
+          || !this.httpRequest.uri().startsWith(prefix)) {
+        continue;
+      }
+      if (prefix.length() > longest) {
+        types.clear();
+        longest = prefix.length();
+      }
+      types.add(matcher.getBehavior());
+    }
+    return !types.contains(RequestBehaviorType.READ_ONLY)
+        || types.contains(RequestBehaviorType.WRITE_ONLY)
+        || types.contains(RequestBehaviorType.READ_MODIFY_WRITE);
+  }
+
   @Override
   public VectorTimestamp getLastTimestamp(String timestampName) {
     assert timestampName.equals("R") || timestampName.equals("W");

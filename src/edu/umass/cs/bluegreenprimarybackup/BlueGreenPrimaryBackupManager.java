@@ -1534,16 +1534,12 @@ public class BlueGreenPrimaryBackupManager<NodeIDType> {
   }
 
   /**
-   * A single request is a write if its HTTP method is POST, PUT, DELETE or PATCH. A batch is a
+   * A single request is a write as decided by the service's request matchers. A batch is a
    * write if any request inside it is a write. Anything else is not a write.
    */
   public static boolean isWriteRequest(Request request) {
     if (request instanceof XdnHttpRequest xdnHttpRequest) {
-      HttpMethod method = xdnHttpRequest.getHttpRequest().method();
-      return method.equals(HttpMethod.POST)
-              || method.equals(HttpMethod.PUT)
-              || method.equals(HttpMethod.DELETE)
-              || method.equals(HttpMethod.PATCH);
+      return xdnHttpRequest.isWrite();
     }
     if (request instanceof XdnHttpRequestBatch batch) {
       for (XdnHttpRequest inner : batch.getRequestList()) {
