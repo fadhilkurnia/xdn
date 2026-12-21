@@ -34,6 +34,7 @@ import java.nio.file.Files;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -126,6 +127,10 @@ public class BlueGreenPrimaryBackupManager<NodeIDType> {
           new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, Future<?>> snpApplyLoops = new ConcurrentHashMap<>();
 
+  // Writes that ran on the primary and are not committed yet, one counter per primary term.
+  private final ConcurrentHashMap<String, AtomicInteger> uncommittedWrites =
+          new ConcurrentHashMap<>();
+
   private final ConcurrentHashMap<String, BlockingQueue<PendingWrite>> doneQueues =
           new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, Future<?>> captureLoops = new ConcurrentHashMap<>();
@@ -214,7 +219,13 @@ public class BlueGreenPrimaryBackupManager<NodeIDType> {
   private record DiffCommittedEvent(
           int placement, int pEpoch, int count, boolean handled, ExecutedCallback callback) {}
 
-  private record PendingWrite(Request request, ExecutedCallback callback, int placement, int pEpoch) {
+  /** `uncommitted` is the counter this entry raised. It is null for reads. */
+  private record PendingWrite(
+          Request request,
+          ExecutedCallback callback,
+          int placement,
+          int pEpoch,
+          AtomicInteger uncommitted) {
     boolean sameEpochAs(PendingWrite p) {
       return (placement == p.placement) && (pEpoch == p.pEpoch);
     }
@@ -820,6 +831,10 @@ public class BlueGreenPrimaryBackupManager<NodeIDType> {
     ExecutedCallback plain = release(writes);
     return (ignored, handled) -> {
       if (handled) {
+        // Lowered before the clients are answered, so their next read sees it
+        for (PendingWrite w : writes) {
+          if (w.uncommitted() != null) w.uncommitted().decrementAndGet();
+        }
         try {
           if (isSequential(serviceName)) {
             String value = placement + "." + count;
@@ -884,7 +899,11 @@ public class BlueGreenPrimaryBackupManager<NodeIDType> {
     BlockingQueue<PendingWrite> queue =
             doneQueues.computeIfAbsent(serviceName, k -> new LinkedBlockingQueue<>());
     // Bootstrap entry. Forces the first diff to be proposed even when it is empty.
-    queue.add(new PendingWrite(null, null, placement, pEpoch));
+    // Starts at 1 for the bootstrap diff, so no read is answered early before it commits
+    AtomicInteger uncommitted = new AtomicInteger(1);
+    uncommittedWrites.put(serviceName, uncommitted);
+    // Bootstrap entry. Forces the first diff to be proposed even when it is empty.
+    queue.add(new PendingWrite(null, null, placement, pEpoch, uncommitted));
     captureLoops.put(
             serviceName,
             backgroundThreadPool.submit(() -> captureLoop(serviceName, placement, pEpoch, queue)));
@@ -1367,13 +1386,21 @@ public class BlueGreenPrimaryBackupManager<NodeIDType> {
     }
 
     if (role == Role.PRIMARY) {
+      // Raised before the write executes, so a read that sees the write also sees the raise
+      AtomicInteger uncommitted = isWriteRequest ? uncommittedWrites.get(serviceName) : null;
+      if (uncommitted != null) uncommitted.incrementAndGet();
       app.execute(request);
 
-      // Only writes need a diff. Reads under linearizable and sequential also wait for one.
-      // Linearizable needs it for ordering. Sequential needs it so the read's cookie names a
-      // committed diff.
+      // Only writes need a diff. Linearizable reads also wait for one, for ordering. Sequential
+      // reads wait only when they cannot be answered now, so their cookie names a committed diff.
       if (!isWriteRequest && !isLinearizable(serviceName) && !isSequential(serviceName)) {
         callback.executed(request, true);
+        return true;
+      }
+
+      if (!isWriteRequest
+              && isSequential(serviceName)
+              && answerReadNow(serviceName, request, callback)) {
         return true;
       }
 
@@ -1389,7 +1416,7 @@ public class BlueGreenPrimaryBackupManager<NodeIDType> {
         return true;
       }
 
-      PendingWrite write = new PendingWrite(request, callback, placement, pEpoch);
+      PendingWrite write = new PendingWrite(request, callback, placement, pEpoch, uncommitted);
       queue.add(write);
 
       // The role may have changed after the check above. If the capture loop was already
@@ -1409,7 +1436,7 @@ public class BlueGreenPrimaryBackupManager<NodeIDType> {
       // SEQUENTIAL. A client that wrote must not read older state than its own write.
       // The count is read here, before the container type below, because the writer sets the
       // type first.
-      if (isSequential(serviceName) && readNeedsPrimary(serviceName, request)) {
+      if (isSequential(serviceName) && isCookieAhead(serviceName, request, liveStateDiffCount)) {
         if (currPrimaryID.get(serviceName) == null) {
           replyWithStatus(
                   request,
@@ -1446,6 +1473,34 @@ public class BlueGreenPrimaryBackupManager<NodeIDType> {
     }
 
     throw new IllegalStateException("Unhandled role " + role + " for service " + serviceName);
+  }
+
+  /**
+   * Answers a sequential read at the primary without a proposal. Call it after the read executed.
+   * Returns false if the read has to wait for a diff.
+   */
+  private boolean answerReadNow(String serviceName, Request request, ExecutedCallback callback) {
+    // Counter first, then count. The count then covers every write the counter has let go.
+    AtomicInteger uncommitted = uncommittedWrites.get(serviceName);
+    if (uncommitted == null || uncommitted.get() != 0) return false;
+
+    Integer placement = currPlacement.get(serviceName);
+    Integer count = cmtStateDiffCount.get(serviceName);
+    if (placement == null || count == null || count < 0) return false;
+
+    // A newer cookie means another node has taken over as primary
+    if (currentRole.get(serviceName) != Role.PRIMARY
+            || isCookieAhead(serviceName, request, cmtStateDiffCount)) {
+      return false;
+    }
+
+    try {
+      stampStateDiffCookie(request, stateDiffCookieName(serviceName), placement + "." + count);
+    } catch (Throwable t) {
+      logger.log(Level.WARNING, myNodeID + ":PBM could not stamp read for " + serviceName, t);
+    }
+    callback.executed(request, true);
+    return true;
   }
 
   /** Answers an HTTP request or a batch of them with a plain status and message. */
@@ -1486,15 +1541,16 @@ public class BlueGreenPrimaryBackupManager<NodeIDType> {
   }
 
   /**
-   * True when a backup cannot serve this read from its live container without risking a state
-   * older than the client's own latest write. A batch needs the primary if any request does.
+   * True when a cookie in the request names a newer state than this node's placement and count, or
+   * cannot be read. This node then cannot answer the read alone. A batch counts if any request does.
    */
-  private boolean readNeedsPrimary(String serviceName, Request request) {
+  private boolean isCookieAhead(
+          String serviceName, Request request, Map<String, Integer> counts) {
     // Placement first, then count. handleStartEpochPacket resets the count before the placement.
     Integer placement = currPlacement.get(serviceName);
-    Integer liveCount = liveStateDiffCount.get(serviceName);
+    Integer nodeCount = counts.get(serviceName);
     int curPlacement = (placement == null) ? -1 : placement;
-    int curCount = (liveCount == null) ? -1 : liveCount;
+    int curCount = (nodeCount == null) ? -1 : nodeCount;
 
     List<XdnHttpRequest> requests = new ArrayList<>();
     if (request instanceof XdnHttpRequestBatch batch) {
@@ -2159,6 +2215,7 @@ public class BlueGreenPrimaryBackupManager<NodeIDType> {
       currentLiveDirType.remove(serviceName);
       snpDiffApplyLocks.remove(serviceName);
       doneQueues.remove(serviceName);
+      uncommittedWrites.remove(serviceName);
       inFlightDiffs.remove(serviceName);
       stopStates.remove(serviceName);
     } finally {
