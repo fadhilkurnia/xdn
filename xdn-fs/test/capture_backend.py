@@ -267,6 +267,9 @@ class EbpfBackend(CaptureBackend):
         # sends events after the inode lock is released.
         if os.environ.get("EBPF_LOCK_ORDER", "1") in ("0", "false", ""):
             cmd.append("--no-lock-order")
+        # A small ring buffer tests how writes are refused when it is full.
+        if os.environ.get("EBPF_RING_SIZE"):
+            cmd += ["--ring-size", os.environ["EBPF_RING_SIZE"]]
         cmd += ["--socket", str(socket_path), str(target_dir)]
 
         log_file = open(log_path, "w")

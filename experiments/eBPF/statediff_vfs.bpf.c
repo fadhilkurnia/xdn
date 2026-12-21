@@ -33,6 +33,10 @@
 #define FALLOC_FL_PUNCH_HOLE 0x02
 #define FALLOC_FL_ZERO_RANGE 0x10
 
+// From include/linux/fs.h and uapi/asm-generic/errno-base.h.
+#define MAY_WRITE 0x2
+#define ENOSPC 28
+
 /*
  * Page-cache geometry for the writeback hook. PAGE_SHIFT 12 means 4 KiB base
  * pages, which is correct on x86-64 (base pages are always 4 KiB, even when
@@ -129,8 +133,10 @@ struct statediff_vfs_pending {
 	 */
 	unsigned long long emitted;
 	unsigned long long base;
-	// writev only: source bytes walked so far by the segment loops.
+	// writev only: running total of the segment loops.
 	unsigned long long walked;
+	// write/writev only: this call's share of in_flight.
+	unsigned long long reserved;
 };
 
 enum statediff_vfs_error {
@@ -148,7 +154,7 @@ enum statediff_vfs_error {
 // These maps deliver events and report whether a batch is complete.
 struct {
 	__uint(type, BPF_MAP_TYPE_RINGBUF);
-	__uint(max_entries, 64 * 1024 * 1024);
+	__uint(max_entries, STATEDIFF_VFS_RING_SIZE);
 } rb SEC(".maps");
 
 struct {
@@ -291,6 +297,12 @@ const volatile unsigned int ignored_pid = 0;
  */
 const volatile unsigned int lock_order = 1;
 
+// Actual size of rb, which --ring-size can change.
+const volatile unsigned long long ring_size = STATEDIFF_VFS_RING_SIZE;
+
+// Ring-buffer bytes promised to writes that have not returned yet.
+unsigned long long in_flight = 0;
+
 static __always_inline void count_error(enum statediff_vfs_error error,
 					unsigned long long value)
 {
@@ -359,6 +371,7 @@ static __always_inline void init_pending(struct statediff_vfs_pending *p,
 	p->emitted = 0;
 	p->base = 0;
 	p->walked = 0;
+	p->reserved = 0;
 	p->parent.dev = 0;
 	p->parent.ino = 0;
 	p->object.dev = 0;
@@ -1204,6 +1217,145 @@ int BPF_PROG(handle_iomap_buffered_write_ret, struct kiocb *iocb,
 	return write_locked(iocb, iter, (long long)ret);
 }
 
+/*
+ * Reservation. A write whose event does not fit in the ring buffer would be lost
+ * after the file has already changed. So each write claims its bytes first, and
+ * is refused with ENOSPC if they are not there.
+ *
+ * Looking at the free space alone is not enough, because two threads can see the
+ * same free bytes. in_flight makes the claim atomic: it holds the bytes of every
+ * write that has not returned. A write counts twice between sending its events
+ * and returning, which can refuse a write too early but never admits one too many.
+ */
+
+/*
+ * What one event can take besides its payload: the event header, the 8-byte
+ * ring-buffer header, and up to 7 bytes of padding.
+ */
+#define EVENT_OVERHEAD ((STATEDIFF_VFS_EVENT_HEADER_LEN + 8 + 7 + 7) & ~7ULL)
+
+// A need that no ring buffer can meet.
+#define NEED_IMPOSSIBLE (~0ULL)
+
+static long writev_need_seg(unsigned int i, void *data)
+{
+	unsigned long long *key = data;
+	struct statediff_vfs_pending *p;
+	const struct iovec *vec;
+	struct iovec seg;
+
+	p = bpf_map_lookup_elem(&pending_writev, key);
+	if (!p)
+		return 1;
+	vec = (const struct iovec *)p->iov_ptr;
+	if (bpf_probe_read_user(&seg, sizeof(seg), &vec[i]) < 0) {
+		// Nothing is lost yet. The loss counters judge this one later.
+		p->walked = 0;
+		return 1;
+	}
+	if (seg.iov_len > STATEDIFF_VFS_MAX_WRITE_DATA_LEN) {
+		p->walked = NEED_IMPOSSIBLE;
+		return 1;
+	}
+	p->walked += seg.iov_len + EVENT_OVERHEAD;
+	return 0;
+}
+
+/*
+ * Upper bound on the ring-buffer bytes this write can use: one event per 4 MiB
+ * for write, one per segment for writev, and one more because the lock-held hook
+ * and the return hook may split an event between them. A write that is too large
+ * to capture can never be met. Zero means there is nothing to reserve.
+ */
+static __always_inline unsigned long long write_need(
+	struct statediff_vfs_pending *p, unsigned long long *key, int vectored)
+{
+	unsigned int segs;
+	unsigned long long chunks;
+
+	if (!vectored) {
+		if (!p->size)
+			return 0;
+		if (p->size > (unsigned long long)STATEDIFF_VFS_MAX_WRITE_CHUNKS *
+				      STATEDIFF_VFS_MAX_WRITE_DATA_LEN)
+			return NEED_IMPOSSIBLE;
+		chunks = (p->size + STATEDIFF_VFS_MAX_WRITE_DATA_LEN - 1) /
+			 STATEDIFF_VFS_MAX_WRITE_DATA_LEN;
+		return p->size + (chunks + 1) * EVENT_OVERHEAD;
+	}
+
+	segs = p->iov_segs;
+	if (segs > STATEDIFF_VFS_MAX_IOV_SEGS)
+		return NEED_IMPOSSIBLE;
+	p->walked = 0;
+	bpf_loop(segs, writev_need_seg, key, 0);
+	if (!p->walked || p->walked == NEED_IMPOSSIBLE)
+		return p->walked;
+	return p->walked + EVENT_OVERHEAD;
+}
+
+static __always_inline void release_reservation(struct statediff_vfs_pending *p)
+{
+	if (p->reserved)
+		__sync_fetch_and_sub(&in_flight, p->reserved);
+	p->reserved = 0;
+}
+
+/*
+ * A return hook can be missed, for example when more writev calls run at once
+ * than the kretprobe has instances for. Give that call's reservation back when
+ * the thread writes again, or it would shrink the ring buffer for good.
+ */
+static __always_inline void release_missed(void *map, unsigned long long *key)
+{
+	struct statediff_vfs_pending *p = bpf_map_lookup_elem(map, key);
+
+	if (p)
+		release_reservation(p);
+}
+
+/*
+ * vfs_write() and vfs_writev() both call this after the entry hook and before
+ * they touch the file, so a refusal leaves the file as it was.
+ */
+SEC("fmod_ret/security_file_permission")
+int BPF_PROG(handle_file_permission, struct file *file, int mask, int ret)
+{
+	unsigned long long key = current_key();
+	struct statediff_vfs_pending *p;
+	unsigned long long limit = ring_size - STATEDIFF_VFS_RING_MARGIN;
+	unsigned long long total;
+	unsigned long long need;
+	int vectored = 0;
+
+	if (ret || !(mask & MAY_WRITE))
+		return ret;
+	p = bpf_map_lookup_elem(&pending_write, &key);
+	if (!p) {
+		p = bpf_map_lookup_elem(&pending_writev, &key);
+		vectored = 1;
+	}
+	if (!p || p->reserved || p->target_ptr != (unsigned long long)file)
+		return 0;
+	// A file without a name is not captured, so it needs no space either.
+	if (write_target_unlinked(file))
+		return 0;
+
+	need = write_need(p, &key, vectored);
+	if (!need)
+		return 0;
+	if (need >= limit)
+		return -ENOSPC;
+
+	total = __sync_fetch_and_add(&in_flight, need) + need;
+	if (total + bpf_ringbuf_query(&rb, BPF_RB_AVAIL_DATA) >= limit) {
+		__sync_fetch_and_sub(&in_flight, need);
+		return -ENOSPC;
+	}
+	p->reserved = need;
+	return 0;
+}
+
 // Shared entry path. Remembers which file this thread is writing to.
 static __always_inline struct statediff_vfs_pending *save_write(struct file *file,
 								loff_t *pos)
@@ -1282,6 +1434,7 @@ int BPF_PROG(handle_vfs_write, struct file *file, const char *buf,
 		return 0;
 	p->size = count;
 	p->buf = buf;
+	release_missed(&pending_write, &key);
 	if (bpf_map_update_elem(&pending_write, &key, p, BPF_ANY) < 0)
 		count_error(SD_VFS_ERROR_INTERNAL, 1);
 	return 0;
@@ -1305,6 +1458,7 @@ int BPF_PROG(handle_vfs_write_ret, struct file *file, const char *buf,
 		    write_target_live(file, p))
 			emit_write_bytes(p, base, ret);
 	}
+	release_reservation(p);
 	bpf_map_delete_elem(&pending_write, &key);
 	return 0;
 }
@@ -1337,6 +1491,7 @@ int BPF_KPROBE(handle_vfs_writev, struct file *file, const struct iovec *vec,
 	p->iov_ptr = (unsigned long long)vec;
 	p->iov_segs = vlen;
 
+	release_missed(&pending_writev, &key);
 	if (bpf_map_update_elem(&pending_writev, &key, p, BPF_ANY) < 0)
 		count_error(SD_VFS_ERROR_INTERNAL, 1);
 	return 0;
@@ -1359,6 +1514,7 @@ int BPF_KRETPROBE(handle_vfs_writev_ret, ssize_t ret)
 		    write_target_live((struct file *)p->target_ptr, p))
 			emit_writev_bytes(p, key, base, ret);
 	}
+	release_reservation(p);
 	bpf_map_delete_elem(&pending_writev, &key);
 	return 0;
 }

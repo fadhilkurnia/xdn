@@ -11,6 +11,13 @@
  */
 #define STATEDIFF_VFS_MAX_WRITE_CHUNKS 8
 
+/*
+ * Ring buffer size, and the part of it that write reservations may not use. That
+ * margin is for the events that do not reserve: create, rename, truncate, AIO.
+ */
+#define STATEDIFF_VFS_RING_SIZE (64 * 1024 * 1024)
+#define STATEDIFF_VFS_RING_MARGIN (1024 * 1024)
+
 // "VFS1" file signature.
 #define STATEDIFF_VFS_MAGIC 0x31534656U
 #define STATEDIFF_VFS_VERSION 1

@@ -54,6 +54,9 @@ static int mmap_snapshot = 0;
  */
 static int lock_order = 1;
 
+// Ring buffer bytes. A small ring makes it easy to test what happens when full.
+static unsigned long ring_size = STATEDIFF_VFS_RING_SIZE;
+
 // Inode-to-path tables resolve kernel events within the tracked tree.
 struct dir_entry {
 	struct statediff_vfs_inode_key key;
@@ -1477,8 +1480,30 @@ static void usage(const char *prog)
 		"                     events after the inode lock is released. Writers\n"
 		"                     that share a file wait less, but concurrent\n"
 		"                     changes to the same bytes may be replayed in the\n"
-		"                     wrong order.\n",
+		"                     wrong order.\n"
+		"  --ring-size BYTES  Ring buffer size, a power of two. Default 64 MiB.\n"
+		"                     Meant for tests. A write that does not fit is\n"
+		"                     refused with ENOSPC before it changes the file.\n",
 		prog, prog);
+}
+
+// The kernel wants a power of two that is a multiple of the page size.
+static int parse_ring_size(const char *arg)
+{
+	char *end;
+	unsigned long size;
+
+	errno = 0;
+	size = strtoul(arg, &end, 0);
+	if (errno || end == arg || *end || (size & (size - 1)) ||
+	    size < 2UL * STATEDIFF_VFS_RING_MARGIN || size > 1UL << 30) {
+		fprintf(stderr,
+			"Invalid ring size %s: expected a power of two from "
+			"2 MiB to 1 GiB, in bytes\n", arg);
+		return -1;
+	}
+	ring_size = size;
+	return 0;
 }
 
 static int read_stats(struct statediff_vfs_bpf *skel,
@@ -1859,6 +1884,10 @@ int main(int argc, char **argv)
 			mmap_snapshot = 1;
 		} else if (strcmp(argv[i], "--no-lock-order") == 0) {
 			lock_order = 0;
+		} else if (strcmp(argv[i], "--ring-size") == 0 && i + 1 < argc) {
+			if (parse_ring_size(argv[i + 1]) < 0)
+				return 1;
+			consumed_args = 2;
 		} else {
 			continue;
 		}
@@ -1929,6 +1958,12 @@ int main(int argc, char **argv)
 
 	skel->rodata->ignored_pid = (unsigned int)getpid();
 	skel->rodata->lock_order = (unsigned int)lock_order;
+	skel->rodata->ring_size = ring_size;
+	err = bpf_map__set_max_entries(skel->maps.rb, (unsigned int)ring_size);
+	if (err) {
+		fprintf(stderr, "Failed to size the ring buffer: %d\n", err);
+		goto cleanup;
+	}
 
 	// Allocate one large event scratch slot per possible CPU.
 	{
