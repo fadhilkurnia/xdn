@@ -288,10 +288,10 @@ public class NonDeterministicService {
         + filename;
   }
 
-  public boolean movePrpDiffToCmtDiff(String serviceName, String filename) {
+  public boolean linkPrpDiffToCmtDiff(String serviceName, String filename) {
     Integer epoch = servicePlacementEpoch.get(serviceName);
     if (epoch == null) return false;
-    return stateDiffRecorder.movePrpDiffToCmtDiff(serviceName, epoch, filename);
+    return stateDiffRecorder.linkPrpDiffToCmtDiff(serviceName, epoch, filename);
   }
 
   // -------------------------------------------------------------------------

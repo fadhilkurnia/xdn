@@ -367,8 +367,8 @@ public class XdnApp
     return nonDeterministicService.getPrpDiffFilePath(nodeID, serviceName, filename);
   }
 
-  public boolean movePrpDiffToCmtDiff(String serviceName, String filename) {
-    return nonDeterministicService.movePrpDiffToCmtDiff(serviceName, filename);
+  public boolean linkPrpDiffToCmtDiff(String serviceName, String filename) {
+    return nonDeterministicService.linkPrpDiffToCmtDiff(serviceName, filename);
   }
 
   // -------------------------------------------------------------------------

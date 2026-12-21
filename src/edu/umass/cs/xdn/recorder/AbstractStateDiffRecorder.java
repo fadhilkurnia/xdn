@@ -2,7 +2,12 @@ package edu.umass.cs.xdn.recorder;
 
 import edu.umass.cs.xdn.XdnConfig;
 import edu.umass.cs.xdn.utils.Shell;
+import java.io.FileOutputStream;
+import java.io.IOException;
 import java.net.InetAddress;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Map;
 
 public abstract class AbstractStateDiffRecorder {
@@ -133,20 +138,29 @@ public abstract class AbstractStateDiffRecorder {
   public boolean writeToPrpDiff(
       String serviceName, int placementEpoch, String filename, byte[] encodedState) {
     String filePath = getPrpDiffFilePath(serviceName, placementEpoch, filename);
-    try (java.io.FileOutputStream fos = new java.io.FileOutputStream(filePath)) {
+    try (FileOutputStream fos = new FileOutputStream(filePath);
+        FileChannel dir = FileChannel.open(Path.of(getPrpDiffDir(serviceName, placementEpoch)))) {
       fos.write(encodedState);
-      fos.flush();
+      fos.getFD().sync(); // the contents of the file
+      dir.force(true); // the file's name in the directory
       return true;
-    } catch (java.io.IOException e) {
+    } catch (IOException e) {
       throw new RuntimeException(e);
     }
   }
 
-  // Moves committed stateDiffs from prpDiff/ into cmtDiff/
-  public boolean movePrpDiffToCmtDiff(String serviceName, int placementEpoch, String filename) {
-    String src = getPrpDiffFilePath(serviceName, placementEpoch, filename);
-    String dest = getStateDiffDir(serviceName, placementEpoch) + filename;
-    return Shell.runCommand(String.format("mv %s %s", src, dest)) == 0;
+  // Hard links a committed stateDiff from prpDiff/ into cmtDiff/. The prpDiff/ name stays until the
+  // epoch directory is removed, so a replica that missed the file can still get it.
+  public boolean linkPrpDiffToCmtDiff(String serviceName, int placementEpoch, String filename) {
+    Path src = Path.of(getPrpDiffFilePath(serviceName, placementEpoch, filename));
+    Path dest = Path.of(getStateDiffDir(serviceName, placementEpoch) + filename);
+    try {
+      Files.deleteIfExists(dest);
+      Files.createLink(dest, src);
+      return true;
+    } catch (IOException e) {
+      throw new RuntimeException(e);
+    }
   }
 
   // Deletes one stateDiff file from cmtDiff/. Returns false if the file did not exist.
