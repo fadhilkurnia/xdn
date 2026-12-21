@@ -263,6 +263,10 @@ class EbpfBackend(CaptureBackend):
         # harnesses need it and it costs nothing for workloads that never mmap.
         if os.environ.get("EBPF_MMAP_SNAPSHOT", "1") not in ("0", "false", ""):
             cmd.append("--mmap-snapshot")
+        # On by default in the binary. EBPF_LOCK_ORDER=0 tests the path that
+        # sends events after the inode lock is released.
+        if os.environ.get("EBPF_LOCK_ORDER", "1") in ("0", "false", ""):
+            cmd.append("--no-lock-order")
         cmd += ["--socket", str(socket_path), str(target_dir)]
 
         log_file = open(log_path, "w")

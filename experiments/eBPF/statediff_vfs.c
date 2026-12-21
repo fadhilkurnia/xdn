@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <time.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -18,6 +19,7 @@
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 #include <bpf/bpf.h>
 #include <bpf/btf.h>
@@ -27,6 +29,9 @@
 
 #define KERNEL_MINORBITS 20
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+
+// How long a capture waits for an fallocate that is still running.
+#define FALLOC_WAIT_MS 10000
 
 static volatile sig_atomic_t exiting;
 
@@ -40,6 +45,14 @@ static volatile sig_atomic_t exiting;
  * on with --mmap-snapshot whenever capture completeness matters.
  */
 static int mmap_snapshot = 0;
+
+/*
+ * Send write, truncate, create, and fallocate events while the kernel still
+ * holds the inode lock, so that replay order equals mutation order. On unless
+ * --no-lock-order is given. The payload copy then happens under the lock, which
+ * makes other writers of the same file wait longer.
+ */
+static int lock_order = 1;
 
 // Inode-to-path tables resolve kernel events within the tracked tree.
 struct dir_entry {
@@ -65,12 +78,16 @@ struct batch_record {
 	char *new_path;
 	void *data;
 	unsigned int data_len;
+	// Set while the fallocate behind this record is still running.
+	int tentative;
+	unsigned long long cookie;
 };
 
 struct event_batch {
 	struct batch_record *records;
 	size_t count;
 	size_t cap;
+	size_t tentative_count;
 	unsigned long long next_seq;
 };
 
@@ -329,6 +346,49 @@ err:
 	free(record->data);
 	memset(record, 0, sizeof(*record));
 	return -1;
+}
+
+/*
+ * An fallocate reports its place in the mutation order while it holds the inode
+ * lock, but its outcome only after releasing it. The record is appended at once
+ * so it keeps that place, and is tentative until the outcome arrives.
+ */
+static void mark_last_tentative(struct event_batch *b, unsigned long long cookie)
+{
+	struct batch_record *record = &b->records[b->count - 1];
+
+	record->tentative = 1;
+	record->cookie = cookie;
+	b->tentative_count++;
+}
+
+/*
+ * An unknown cookie is not an error. Its event was skipped because the parent
+ * directory could not be resolved.
+ */
+static void settle_tentative(struct event_batch *b, unsigned long long cookie,
+			     int commit)
+{
+	size_t i = b->tentative_count ? b->count : 0;
+
+	while (i-- > 0) {
+		struct batch_record *record = &b->records[i];
+
+		if (!record->tentative || record->cookie != cookie)
+			continue;
+		b->tentative_count--;
+		if (commit) {
+			record->tentative = 0;
+			return;
+		}
+		free(record->path);
+		free(record->new_path);
+		free(record->data);
+		memmove(record, record + 1,
+			(b->count - i - 1) * sizeof(*record));
+		b->count--;
+		return;
+	}
 }
 
 static struct dio_tentative *dio_find(struct dio_table *t,
@@ -944,12 +1004,39 @@ static int resolve_event_path(struct runtime_state *rt,
 	return join_rel(entry->path, name, out, out_size);
 }
 
+/*
+ * Only the filesystems in statediff_vfs_fs_is_ordered() report mutations from
+ * inside the inode lock. Capture works on any other, but two threads that change
+ * the same bytes of one file may be recorded in the wrong order.
+ */
+static void warn_if_unordered_fs(const char *path)
+{
+	struct statfs fs;
+
+	// main() prints one warning for the whole tree instead.
+	if (!lock_order)
+		return;
+	if (statfs(path, &fs) < 0) {
+		fprintf(stderr, "Failed to identify the filesystem of %s: %s\n",
+			path, strerror(errno));
+		return;
+	}
+	if (statediff_vfs_fs_is_ordered((unsigned int)fs.f_type))
+		return;
+	fprintf(stderr,
+		"WARNING: %s is not on ext4, F2FS, or XFS (filesystem magic "
+		"0x%x). Concurrent mutations of the same file are captured, but "
+		"their order is NOT guaranteed.\n",
+		path, (unsigned int)fs.f_type);
+}
+
 // Walk the tree once at startup so the inode-to-path table is populated before
 // any hook fires. Without this, early events would resolve to placeholders.
 static int seed_dir(struct runtime_state *rt, const char *abs_path,
 		    const char *rel_path)
 {
 	struct statediff_vfs_inode_key key;
+	struct statediff_vfs_inode_key child_key;
 	unsigned char tracked = 1;
 	struct dirent *de;
 	struct stat st;
@@ -991,6 +1078,9 @@ static int seed_dir(struct runtime_state *rt, const char *abs_path,
 		}
 		if (!S_ISDIR(st.st_mode))
 			continue;
+		stat_to_key(&st, &child_key);
+		if (child_key.dev != key.dev)
+			warn_if_unordered_fs(child_abs);
 		if (seed_dir(rt, child_abs, child_rel) < 0) {
 			rc = -1;
 			break;
@@ -1180,33 +1270,49 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 	case SD_VFS_OP_TRUNCATE:
 		path_rc = resolve_event_path(rt, &e->parent, e->name, old_path,
 					     sizeof(old_path));
-		if (path_rc == 0 &&
-		    append_batch_record(rt, e->op, old_path, NULL, 0, 0,
+		if (path_rc != 0)
+			break;
+		if (append_batch_record(rt, e->op, old_path, NULL, 0, 0,
 					e->size, 0, NULL, 0) < 0) {
 			fprintf(stderr, "Failed to append TRUNCATE record\n");
 			rt->batch_error = 1;
+		} else if (e->flags & SD_VFS_EVENT_F_TENTATIVE) {
+			mark_last_tentative(&rt->batch, e->cookie);
 		}
 		break;
 	case SD_VFS_OP_ZERO_RANGE:
 		path_rc = resolve_event_path(rt, &e->parent, e->name, old_path,
 					     sizeof(old_path));
 		if (path_rc == 0) {
+			unsigned int tentative =
+				e->flags & SD_VFS_EVENT_F_TENTATIVE;
+			unsigned int flags =
+				e->flags & ~SD_VFS_EVENT_F_TENTATIVE;
+
 			if (e->data_len || !e->size ||
-			    (e->flags & ~SD_VFS_ZERO_RANGE_F_KEEP_SIZE)) {
+			    (flags & ~SD_VFS_ZERO_RANGE_F_KEEP_SIZE)) {
 				fprintf(stderr,
 					"Invalid ZERO_RANGE event for %s: offset=%llu size=%llu flags=0x%x data_len=%u\n",
 					old_path, e->offset, e->size, e->flags,
 					e->data_len);
 				rt->batch_error = 1;
 			} else if (append_batch_record(rt, e->op, old_path, NULL,
-						       e->flags, e->offset,
+						       flags, e->offset,
 						       e->size, 0, NULL, 0) < 0) {
 				fprintf(stderr, "Failed to append ZERO_RANGE record\n");
 				rt->batch_error = 1;
+			} else if (tentative) {
+				mark_last_tentative(&rt->batch, e->cookie);
 			}
 			if (!key_is_zero(&e->object))
 				upsert_dir_entry(&rt->files, &e->object, old_path);
 		}
+		break;
+	case SD_VFS_OP_FALLOC_COMMIT:
+		settle_tentative(&rt->batch, e->cookie, 1);
+		break;
+	case SD_VFS_OP_FALLOC_ABORT:
+		settle_tentative(&rt->batch, e->cookie, 0);
 		break;
 	case SD_VFS_OP_UNLINK:
 		path_rc = resolve_event_path(rt, &e->parent, e->name, old_path,
@@ -1366,7 +1472,12 @@ static void usage(const char *prog)
 		"                     shm/WAL-index). Each capture flushes mmap'd files\n"
 		"                     with sync_file_range() and pread()s the dirtied\n"
 		"                     ranges. Off by default: mmap stores are NOT\n"
-		"                     captured unless this flag is given.\n",
+		"                     captured unless this flag is given.\n"
+		"  --no-lock-order    Send write, truncate, create, and fallocate\n"
+		"                     events after the inode lock is released. Writers\n"
+		"                     that share a file wait less, but concurrent\n"
+		"                     changes to the same bytes may be replayed in the\n"
+		"                     wrong order.\n",
 		prog, prog);
 }
 
@@ -1403,8 +1514,11 @@ static unsigned long long stats_loss_count(
  * ones. Two fexit programs cover both shapes, and only the one whose argument
  * list matches the running kernel can be loaded, so the other is disabled
  * here. The running kernel's BTF is the authority on which applies.
+ *
+ * iomap_file_buffered_write() is absent from kernels built without iomap, which
+ * cannot mount XFS either, so its program is disabled there.
  */
-static int select_mkdir_program(struct statediff_vfs_bpf *skel)
+static int select_kernel_programs(struct statediff_vfs_bpf *skel)
 {
 	const struct btf_type *proto;
 	const struct btf_type *ret;
@@ -1431,6 +1545,10 @@ static int select_mkdir_program(struct statediff_vfs_bpf *skel)
 			returns_ptr = ret && btf_is_ptr(ret);
 		}
 	}
+	if (btf__find_by_name_kind(btf, "iomap_file_buffered_write",
+				   BTF_KIND_FUNC) < 0)
+		bpf_program__set_autoload(
+			skel->progs.handle_iomap_buffered_write_ret, false);
 	btf__free(btf);
 
 	if (returns_ptr < 0) {
@@ -1546,6 +1664,52 @@ err:
 	return -1;
 }
 
+static unsigned long long monotonic_ms(void)
+{
+	struct timespec now;
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return (unsigned long long)now.tv_sec * 1000 +
+		(unsigned long long)now.tv_nsec / 1000000;
+}
+
+/*
+ * A batch may not be closed around a tentative record: sending it would ship an
+ * fallocate that can still fail, and holding it back would withhold the mutations
+ * recorded after it. The event that settles it is moments away, so wait for it.
+ * Events that arrive meanwhile join this batch in order.
+ */
+static void wait_for_tentative(struct statediff_vfs_bpf *skel,
+			       struct ring_buffer *rb, struct runtime_state *rt)
+{
+	unsigned long long deadline = monotonic_ms() + FALLOC_WAIT_MS;
+
+	while (rt->batch.tentative_count) {
+		struct statediff_vfs_stats stats;
+		int consumed;
+
+		// A dropped commit never arrives, so stop once anything was lost.
+		if (rt->batch_error || read_stats(skel, &stats) < 0 ||
+		    stats_loss_count(&stats)) {
+			rt->batch_error = 1;
+			return;
+		}
+		if (monotonic_ms() >= deadline) {
+			fprintf(stderr,
+				"%zu fallocate call(s) still running after %d ms\n",
+				rt->batch.tentative_count, FALLOC_WAIT_MS);
+			rt->batch_error = 1;
+			return;
+		}
+		consumed = ring_buffer__poll(rb, 10);
+		if (consumed < 0 && consumed != -EINTR) {
+			fprintf(stderr, "Failed to drain VFS events: %d\n",
+				consumed);
+			rt->batch_error = 1;
+		}
+	}
+}
+
 // Send one complete batch and retain it if the client disconnects.
 static int capture_and_send(struct capture_socket *sock,
 			    struct statediff_vfs_bpf *skel,
@@ -1574,6 +1738,7 @@ static int capture_and_send(struct capture_socket *sock,
 			rt->batch_error = 1;
 		}
 	}
+	wait_for_tentative(skel, rb, rt);
 	if (check_capture_loss(skel) < 0)
 		rt->batch_error = 1;
 
@@ -1692,6 +1857,8 @@ int main(int argc, char **argv)
 			no_parent_check = 1;
 		} else if (strcmp(argv[i], "--mmap-snapshot") == 0) {
 			mmap_snapshot = 1;
+		} else if (strcmp(argv[i], "--no-lock-order") == 0) {
+			lock_order = 0;
 		} else {
 			continue;
 		}
@@ -1761,6 +1928,7 @@ int main(int argc, char **argv)
 	}
 
 	skel->rodata->ignored_pid = (unsigned int)getpid();
+	skel->rodata->lock_order = (unsigned int)lock_order;
 
 	// Allocate one large event scratch slot per possible CPU.
 	{
@@ -1784,7 +1952,23 @@ int main(int argc, char **argv)
 			skel->progs.handle_folio_start_writeback, false);
 	}
 
-	if (select_mkdir_program(skel) < 0) {
+	// Without lock ordering its hooks would only cost time.
+	if (!lock_order) {
+		struct bpf_program *hooks[] = {
+			skel->progs.handle_do_filp_open_entry,
+			skel->progs.handle_d_instantiate_new_ret,
+			skel->progs.handle_d_instantiate_ret,
+			skel->progs.handle_generic_perform_write_ret,
+			skel->progs.handle_iomap_buffered_write_ret,
+			skel->progs.handle_notify_change_ret,
+			skel->progs.handle_file_modified_ret,
+		};
+
+		for (i = 0; i < (int)(sizeof(hooks) / sizeof(hooks[0])); i++)
+			bpf_program__set_autoload(hooks[i], false);
+	}
+
+	if (select_kernel_programs(skel) < 0) {
 		err = -1;
 		goto cleanup;
 	}
@@ -1801,6 +1985,7 @@ int main(int argc, char **argv)
 		fprintf(stderr, "Failed to access tracked_dirs map\n");
 		goto cleanup;
 	}
+	warn_if_unordered_fs(resolved);
 	if (seed_dir(&rt, resolved, ".") < 0) {
 		err = -1;
 		fprintf(stderr, "Failed to seed tracked directories under %s: %s\n",
@@ -1858,6 +2043,11 @@ int main(int argc, char **argv)
 		}
 	}
 
+	if (!lock_order)
+		fprintf(stderr,
+			"WARNING: lock ordering OFF; concurrent mutations of the "
+			"same file are captured, but their order is NOT "
+			"guaranteed.\n");
 	if (!mmap_snapshot)
 		fprintf(stderr,
 			"WARNING: mmap snapshot OFF; content written through "
@@ -1937,6 +2127,7 @@ cleanup:
 			// Drain the writeback ranges appended by the BPF program.
 			ring_buffer__consume(rb);
 		}
+		wait_for_tentative(skel, rb, &rt);
 		if (check_capture_loss(skel) < 0)
 			rt.batch_error = 1;
 		if (rt.batch_error) {

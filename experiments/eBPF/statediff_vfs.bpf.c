@@ -12,6 +12,9 @@
 // From include/linux/fs.h, set on file->f_mode iff the open path created it.
 #define FMODE_CREATED 0x100000
 
+// From uapi/asm-generic/fcntl.h, the same bit on x86 and arm64.
+#define O_CREAT 0100
+
 // From uapi/linux/aio_abi.h, the libaio opcodes. We capture writes only.
 #define IOCB_CMD_PWRITE 1
 #define IOCB_CMD_PWRITEV 8
@@ -109,9 +112,25 @@ struct statediff_vfs_pending {
 	unsigned long long iov_ptr;
 	unsigned long long pos_ptr;
 	unsigned int iov_segs;
-	// Carried from entry: the original arguments are not visible to
-	// kretprobe/vfs_writev, where i_nlink is re-checked.
-	unsigned long long file_ptr;
+	/*
+	 * The file (or, for a truncate, the dentry) the syscall was called on. It
+	 * is not visible to kretprobe/vfs_writev, and the lock-held hooks compare
+	 * it with their own argument so that a nested operation on another file
+	 * is never mistaken for this one.
+	 */
+	unsigned long long target_ptr;
+	// Set when this filesystem's events are sent under the inode lock.
+	unsigned int lock_ordered;
+	// fallocate only: the tentative event has been sent.
+	unsigned int tentative;
+	/*
+	 * write/writev only: source bytes [0, emitted) have been sent, and source
+	 * byte 0 belongs at file offset `base`. The return hook sends the rest.
+	 */
+	unsigned long long emitted;
+	unsigned long long base;
+	// writev only: source bytes walked so far by the segment loops.
+	unsigned long long walked;
 };
 
 enum statediff_vfs_error {
@@ -168,6 +187,14 @@ struct {
 	__type(key, unsigned long long);
 	__type(value, struct statediff_vfs_pending);
 } pending_mkdir SEC(".maps");
+
+// Threads inside open(O_CREAT). The value turns 1 once CREATE has been handled.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 8192);
+	__type(key, unsigned long long);
+	__type(value, unsigned char);
+} pending_open SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
@@ -258,6 +285,12 @@ struct {
 // PID of the capturer itself, so its own filesystem activity is skipped.
 const volatile unsigned int ignored_pid = 0;
 
+/*
+ * Cleared by --no-lock-order. Every mutation is then sent after the lock is
+ * released, as on a filesystem without lock-held hooks.
+ */
+const volatile unsigned int lock_order = 1;
+
 static __always_inline void count_error(enum statediff_vfs_error error,
 					unsigned long long value)
 {
@@ -320,6 +353,12 @@ static __always_inline void init_pending(struct statediff_vfs_pending *p,
 	p->iov_ptr = 0;
 	p->pos_ptr = 0;
 	p->iov_segs = 0;
+	p->target_ptr = 0;
+	p->lock_ordered = 0;
+	p->tentative = 0;
+	p->emitted = 0;
+	p->base = 0;
+	p->walked = 0;
 	p->parent.dev = 0;
 	p->parent.ino = 0;
 	p->object.dev = 0;
@@ -369,18 +408,30 @@ static __always_inline int inode_to_key(struct inode *inode,
  * is closed, so they cannot appear in the final tree, and the name they would
  * be recorded under no longer refers to this inode -- replaying it would
  * recreate a file that must not exist. These writes are therefore dropped,
- * and are not counted as capture loss.
+ * and are not counted as capture loss. The same holds for truncate and
+ * fallocate. vfs_unlink() and vfs_rename() clear the link count under the inode
+ * lock, so a hook that holds that lock gets a final answer.
  */
-static __always_inline int write_target_unlinked(struct file *file)
+static __always_inline int inode_unlinked(struct inode *inode)
 {
-	struct inode *inode;
-
-	if (!file)
-		return 0;
-	inode = BPF_CORE_READ(file, f_inode);
 	if (!inode)
 		return 0;
 	return BPF_CORE_READ(inode, i_nlink) == 0;
+}
+
+static __always_inline int write_target_unlinked(struct file *file)
+{
+	if (!file)
+		return 0;
+	return inode_unlinked(BPF_CORE_READ(file, f_inode));
+}
+
+static __always_inline int inode_lock_ordered(struct inode *inode)
+{
+	if (!lock_order || !inode)
+		return 0;
+	return statediff_vfs_fs_is_ordered(
+		(unsigned int)BPF_CORE_READ(inode, i_sb, s_magic));
 }
 
 static __always_inline int dentry_to_key(struct dentry *dentry,
@@ -463,14 +514,9 @@ static __always_inline int read_dentry_name(struct dentry *dentry, char *name)
  * The tracked check is repeated for the same reason -- a file renamed out of
  * the tree mid-write is no longer part of the captured state.
  */
-static __always_inline int refresh_write_target(struct file *file,
-						struct statediff_vfs_pending *p)
+static __always_inline int refresh_target(struct dentry *dentry,
+					  struct statediff_vfs_pending *p)
 {
-	struct dentry *dentry;
-
-	if (!file)
-		return 0;
-	dentry = BPF_CORE_READ(file, f_path.dentry);
 	if (!dentry_parent_key(dentry, &p->parent))
 		return 0;
 	if (!dir_is_tracked(&p->parent))
@@ -480,6 +526,15 @@ static __always_inline int refresh_write_target(struct file *file,
 		return 0;
 	}
 	return 1;
+}
+
+// Decide whether a write to this file belongs in the batch, and under what name.
+static __always_inline int write_target_live(struct file *file,
+					     struct statediff_vfs_pending *p)
+{
+	if (!file || write_target_unlinked(file))
+		return 0;
+	return refresh_target(BPF_CORE_READ(file, f_path.dentry), p);
 }
 
 static __always_inline void fill_common(struct statediff_vfs_event *e,
@@ -506,6 +561,28 @@ static __always_inline void fill_common(struct statediff_vfs_event *e,
 static __always_inline struct statediff_vfs_event *reserve_empty_event(void)
 {
 	return bpf_ringbuf_reserve(&rb, STATEDIFF_VFS_EVENT_HEADER_LEN, 0);
+}
+
+// Emit a payload-free state transition for one userspace cookie.
+static __always_inline int emit_control(unsigned int op,
+					unsigned long long cookie,
+					long long ret,
+					unsigned long long size)
+{
+	struct statediff_vfs_event *e;
+
+	e = reserve_empty_event();
+	if (!e) {
+		count_error(SD_VFS_ERROR_RINGBUF_DROP, 1);
+		return -1;
+	}
+	__builtin_memset(e, 0, STATEDIFF_VFS_EVENT_HEADER_LEN);
+	e->op = op;
+	e->ret = ret;
+	e->cookie = cookie;
+	e->size = size;
+	bpf_ringbuf_submit(e, 0);
+	return 0;
 }
 
 static __always_inline struct statediff_vfs_event_storage *get_event_scratch(void)
@@ -581,23 +658,120 @@ static __always_inline int save_child_op(void *map, unsigned int op,
 	return 0;
 }
 
+static __always_inline void emit_create(struct dentry *dentry,
+					struct inode *inode)
+{
+	struct statediff_vfs_pending *p;
+	struct statediff_vfs_event *e;
+
+	p = get_scratch(SD_VFS_OP_CREATE);
+	if (!p)
+		return;
+
+	if (!dentry_parent_key(dentry, &p->parent))
+		return;
+	if (!dir_is_tracked(&p->parent))
+		return;
+	if (!read_dentry_name(dentry, p->name)) {
+		count_error(SD_VFS_ERROR_PATH_READ, 1);
+		return;
+	}
+
+	inode_to_key(inode, &p->object);
+	p->mode = BPF_CORE_READ(inode, i_mode);
+	p->is_dir = inode_is_dir(inode);
+
+	e = reserve_empty_event();
+	if (!e) {
+		count_error(SD_VFS_ERROR_RINGBUF_DROP, 1);
+		return;
+	}
+	fill_common(e, p, 0);
+	bpf_ringbuf_submit(e, 0);
+}
+
 /*
  * File creation via open(O_CREAT) does NOT go through vfs_create() on ext4 (and
  * most local filesystems), because lookup_open() calls dir->i_op->create()
  * directly,
  * bypassing the vfs_create() wrapper. Hooking vfs_create only catches
  * mknod-style creation.
+ *
+ * The filesystem's create() ends in d_instantiate_new() (ext4, F2FS) or
+ * d_instantiate() (XFS), with the parent directory still locked, so CREATE is
+ * sent from there and cannot trade places with an unlink or rename of the same
+ * name. Both functions also serve mkdir, symlink, link, and O_TMPFILE. Marking
+ * the thread here limits the hooks to a regular file made by open(O_CREAT).
  */
+SEC("fentry/do_filp_open")
+int BPF_PROG(handle_do_filp_open_entry, int dfd, void *pathname,
+	     struct open_flags *op)
+{
+	unsigned long long key = current_key();
+	unsigned char handled = 0;
+
+	if (filtered_out() || !op ||
+	    !(BPF_CORE_READ(op, open_flag) & O_CREAT))
+		return 0;
+
+	/*
+	 * Not counted when it fails: this is not limited to the tracked tree, and
+	 * without an entry fexit/do_filp_open still sends the CREATE.
+	 */
+	bpf_map_update_elem(&pending_open, &key, &handled, BPF_ANY);
+	return 0;
+}
+
+static __always_inline int create_instantiated(struct dentry *dentry,
+					       struct inode *inode)
+{
+	unsigned long long key = current_key();
+	unsigned char *handled;
+
+	handled = bpf_map_lookup_elem(&pending_open, &key);
+	if (!handled || *handled || !dentry || !inode)
+		return 0;
+	if ((BPF_CORE_READ(inode, i_mode) & S_IFMT) != S_IFREG ||
+	    !inode_lock_ordered(inode))
+		return 0;
+
+	*handled = 1;
+	emit_create(dentry, inode);
+	return 0;
+}
+
+SEC("fexit/d_instantiate_new")
+int BPF_PROG(handle_d_instantiate_new_ret, struct dentry *dentry,
+	     struct inode *inode)
+{
+	return create_instantiated(dentry, inode);
+}
+
+SEC("fexit/d_instantiate")
+int BPF_PROG(handle_d_instantiate_ret, struct dentry *dentry,
+	     struct inode *inode)
+{
+	return create_instantiated(dentry, inode);
+}
+
+// Sends the CREATE that no lock-held hook handled, after the lock is released.
 SEC("fexit/do_filp_open")
 int BPF_PROG(handle_do_filp_open, int dfd, void *pathname, void *op,
 	     struct file *file)
 {
-	struct statediff_vfs_pending *p;
-	struct statediff_vfs_event *e;
+	unsigned long long key = current_key();
+	unsigned char *entry;
+	unsigned char handled;
 	struct dentry *dentry;
-	struct inode *inode;
 	unsigned int fmode;
 	unsigned long fp = (unsigned long)file;
+
+	entry = bpf_map_lookup_elem(&pending_open, &key);
+	handled = entry ? *entry : 0;
+	if (entry)
+		bpf_map_delete_elem(&pending_open, &key);
+	if (handled)
+		return 0;
 
 	// do_filp_open() returns an ERR_PTR (last page) on failure.
 	if (fp == 0 || fp >= (unsigned long)-4095L)
@@ -610,32 +784,10 @@ int BPF_PROG(handle_do_filp_open, int dfd, void *pathname, void *op,
 	if (filtered_out())
 		return 0;
 
-	p = get_scratch(SD_VFS_OP_CREATE);
-	if (!p)
-		return 0;
-
 	dentry = BPF_CORE_READ(file, f_path.dentry);
-	if (!dentry_parent_key(dentry, &p->parent))
+	if (!dentry)
 		return 0;
-	if (!dir_is_tracked(&p->parent))
-		return 0;
-	if (!read_dentry_name(dentry, p->name)) {
-		count_error(SD_VFS_ERROR_PATH_READ, 1);
-		return 0;
-	}
-
-	inode = BPF_CORE_READ(dentry, d_inode);
-	inode_to_key(inode, &p->object);
-	p->mode = BPF_CORE_READ(inode, i_mode);
-	p->is_dir = inode_is_dir(inode);
-
-	e = reserve_empty_event();
-	if (!e) {
-		count_error(SD_VFS_ERROR_RINGBUF_DROP, 1);
-		return 0;
-	}
-	fill_common(e, p, 0);
-	bpf_ringbuf_submit(e, 0);
+	emit_create(dentry, BPF_CORE_READ(dentry, d_inode));
 	return 0;
 }
 
@@ -702,120 +854,83 @@ int BPF_PROG(handle_vfs_mkdir_ret_dentry, struct mnt_idmap *idmap,
 	return mkdir_ret_common(ok ? ret : dentry, ok);
 }
 
-// Buffered writes. The entry hook only records where the user buffer is, and
-// the bytes are copied at exit once the return value says how many were written.
-SEC("fentry/vfs_write")
-int BPF_PROG(handle_vfs_write, struct file *file, const char *buf,
-	     size_t count, loff_t *pos)
+/*
+ * ---------------------------------------------------------------------------
+ * write(2) and writev(2) capture
+ * ---------------------------------------------------------------------------
+ *
+ * The entry hooks only record where the user buffer is. The bytes are copied
+ * once the return value says how many were written, in one of two places.
+ *
+ *   - fexit/generic_perform_write (ext4, F2FS) and
+ *     fexit/iomap_file_buffered_write (XFS) run with the inode lock still held.
+ *     Two threads writing the same range therefore reach the ring buffer in the
+ *     order they changed the page cache. The bytes are sent even if the syscall
+ *     later fails in the O_DSYNC sync, because the page cache has changed.
+ *   - The return hooks run after the lock is released. They send only what the
+ *     lock-held hooks have not: O_DIRECT, DAX, and filesystems outside
+ *     statediff_vfs_fs_is_ordered().
+ *
+ * pending.emitted is the boundary between the two, so no byte is sent twice.
+ */
+
+/*
+ * Send source bytes [p->emitted, end) of a plain write, with source byte 0 at
+ * file offset `base`. The whole range counts as handled even on failure, since a
+ * failure is tallied as loss and already fails the batch.
+ */
+static __always_inline void emit_write_bytes(struct statediff_vfs_pending *p,
+					     unsigned long long base,
+					     unsigned long long end)
 {
-	unsigned long long key = current_key();
-	struct statediff_vfs_pending *p;
-	struct dentry *dentry;
-	loff_t offset = 0;
-
-	if (filtered_out() || !file)
-		return 0;
-
-	p = get_scratch(SD_VFS_OP_WRITE);
-	if (!p)
-		return 0;
-
-	dentry = BPF_CORE_READ(file, f_path.dentry);
-	if (!dentry_parent_key(dentry, &p->parent))
-		return 0;
-	if (!dir_is_tracked(&p->parent))
-		return 0;
-	if (!dentry_to_key(dentry, &p->object))
-		return 0;
-	// The name is deliberately not read here; see refresh_write_target().
-
-	if (pos)
-		bpf_probe_read_kernel(&offset, sizeof(offset), pos);
-
-	p->offset = offset;
-	p->size = count;
-	p->buf = buf;
-	if (bpf_map_update_elem(&pending_write, &key, p, BPF_ANY) < 0)
-		count_error(SD_VFS_ERROR_INTERNAL, 1);
-	return 0;
-}
-
-SEC("fexit/vfs_write")
-int BPF_PROG(handle_vfs_write_ret, struct file *file, const char *buf,
-	     size_t count, loff_t *pos, ssize_t ret)
-{
-	struct statediff_vfs_pending *p;
 	struct statediff_vfs_event_storage *storage;
-	unsigned long long key = current_key();
 	struct statediff_vfs_event *e;
-	unsigned long long written;
-	unsigned long long emitted = 0;
+	unsigned long long emitted = p->emitted;
 	unsigned long long next_emitted;
-	unsigned long long start_offset;
-	loff_t end_offset = 0;
 	unsigned int data_len;
 	int i;
 
-	p = bpf_map_lookup_elem(&pending_write, &key);
-	if (!p)
-		return 0;
-	if (ret <= 0) {
-		bpf_map_delete_elem(&pending_write, &key);
-		return 0;
-	}
-	if (write_target_unlinked(file) || !refresh_write_target(file, p)) {
-		bpf_map_delete_elem(&pending_write, &key);
-		return 0;
-	}
-
-	written = (unsigned long long)ret;
-	start_offset = p->offset;
-	if (pos &&
-	    bpf_probe_read_kernel(&end_offset, sizeof(end_offset), pos) == 0 &&
-	    end_offset >= ret)
-		start_offset = (unsigned long long)(end_offset - ret);
+	p->emitted = end;
+	p->base = base;
 
 	for (i = 0; i < STATEDIFF_VFS_MAX_WRITE_CHUNKS; i++) {
-		if (emitted >= written)
+		if (emitted >= end)
 			break;
 
-		if (written - emitted > STATEDIFF_VFS_MAX_WRITE_DATA_LEN)
+		if (end - emitted > STATEDIFF_VFS_MAX_WRITE_DATA_LEN)
 			data_len = STATEDIFF_VFS_MAX_WRITE_DATA_LEN;
 		else
-			data_len = (unsigned int)(written - emitted);
+			data_len = (unsigned int)(end - emitted);
 
 		if (!data_len ||
 		    data_len > STATEDIFF_VFS_MAX_WRITE_DATA_LEN) {
 			count_error(SD_VFS_ERROR_WRITE_BYTES_DROPPED,
-				    written - emitted);
+				    end - emitted);
 			count_error(SD_VFS_ERROR_INTERNAL, 1);
-			bpf_map_delete_elem(&pending_write, &key);
-			return 0;
+			return;
 		}
 
 		storage = get_event_scratch();
 		if (!storage) {
 			count_error(SD_VFS_ERROR_WRITE_BYTES_DROPPED,
-				    written - emitted);
+				    end - emitted);
 			count_error(SD_VFS_ERROR_INTERNAL, 1);
-			bpf_map_delete_elem(&pending_write, &key);
-			return 0;
+			return;
 		}
 		e = (struct statediff_vfs_event *)storage;
 
 		if (read_user_chunk(storage, data_len, p->buf + emitted) < 0) {
 			count_error(SD_VFS_ERROR_WRITE_BYTES_DROPPED, data_len);
 			count_error(SD_VFS_ERROR_PAYLOAD_READ, 1);
-			bpf_map_delete_elem(&pending_write, &key);
-			return 0;
+			return;
 		}
 
 		fill_common(e, p, data_len);
-		e->offset = start_offset + emitted;
+		e->offset = base + emitted;
 		e->size = data_len;
 		e->data_len = data_len;
 		next_emitted = emitted + data_len;
-		if (next_emitted < written &&
+		if (next_emitted < end &&
 		    i == STATEDIFF_VFS_MAX_WRITE_CHUNKS - 1)
 			e->flags |= SD_VFS_EVENT_F_TRUNCATED;
 
@@ -824,89 +939,56 @@ int BPF_PROG(handle_vfs_write_ret, struct file *file, const char *buf,
 				       0) < 0) {
 			count_error(SD_VFS_ERROR_RINGBUF_DROP, 1);
 			count_error(SD_VFS_ERROR_WRITE_BYTES_DROPPED,
-				    written - emitted);
-			bpf_map_delete_elem(&pending_write, &key);
-			return 0;
+				    end - emitted);
+			return;
 		}
 		emitted = next_emitted;
 	}
 
-	if (emitted < written) {
-		count_error(SD_VFS_ERROR_WRITE_BYTES_DROPPED, written - emitted);
+	if (emitted < end) {
+		count_error(SD_VFS_ERROR_WRITE_BYTES_DROPPED, end - emitted);
 		count_error(SD_VFS_ERROR_INTERNAL, 1);
 	}
-	bpf_map_delete_elem(&pending_write, &key);
-	return 0;
 }
 
 /*
- * writev(2) and pwritev(2) never pass through vfs_write. They reach the file's
- * ->write_iter via do_writev() -> vfs_writev() -> do_iter_write(), all of which
- * are static (inlined) on this kernel and so invisible to fentry. vfs_writev()
- * is the one symbol that still resolves in kallsyms, and it carries the raw
- * user iovec, so attach a k(ret)probe there -- otherwise vectored writes (e.g.
- * PostgreSQL flushing multiple WAL pages with pwritev) are silently missed and
- * replay leaves those files empty. The entry probe only stashes the iovec
- * pointer, the file-position pointer, and the segment count, and the exit probe
- * re-reads the final position and walks the segments with bpf_loop().
- */
-SEC("kprobe/vfs_writev")
-int BPF_KPROBE(handle_vfs_writev, struct file *file, const struct iovec *vec,
-	       unsigned long vlen, loff_t *pos)
-{
-	unsigned long long key = current_key();
-	struct statediff_vfs_pending *p;
-	struct dentry *dentry;
-	loff_t offset = 0;
-
-	if (filtered_out() || !file || !vec)
-		return 0;
-
-	p = get_scratch(SD_VFS_OP_WRITE);
-	if (!p)
-		return 0;
-
-	dentry = BPF_CORE_READ(file, f_path.dentry);
-	if (!dentry_parent_key(dentry, &p->parent))
-		return 0;
-	if (!dir_is_tracked(&p->parent))
-		return 0;
-	if (!dentry_to_key(dentry, &p->object))
-		return 0;
-	// The name is deliberately not read here; see refresh_write_target().
-
-	if (pos)
-		bpf_probe_read_kernel(&offset, sizeof(offset), pos);
-	p->offset = offset;
-	p->pos_ptr = (unsigned long long)pos;
-	p->iov_ptr = (unsigned long long)vec;
-	p->iov_segs = vlen;
-	p->file_ptr = (unsigned long long)file;
-
-	if (bpf_map_update_elem(&pending_writev, &key, p, BPF_ANY) < 0)
-		count_error(SD_VFS_ERROR_INTERNAL, 1);
-	return 0;
-}
-
-/*
- * Per-segment emit. The kretprobe sees only the return value, so the entry
- * probe stashed the user iovec pointer and segment count in pending_writev, and
- * bpf_loop() drives this callback once per segment. Each iovec segment is an
- * independent write whose file offset is the start offset plus the bytes
- * already emitted (segments lie down contiguously), so emitting it as its own
- * WRITE event at storage->data[0] reproduces the bytes without coalescing --
- * userspace merges contiguous segments back together when it builds the batch
- * (append_batch_record() in statediff_vfs.c), where plain C ints do not need to
- * survive the BPF verifier.
+ * Vectored counterpart. bpf_loop() drives the callback once per user iovec
+ * segment. Each segment is an independent write whose file offset is `base` plus
+ * the source bytes before it (segments lie down contiguously), so emitting it as
+ * its own WRITE event at storage->data[0] reproduces the bytes without
+ * coalescing -- userspace merges contiguous segments back together when it
+ * builds the batch (append_batch_record() in statediff_vfs.c), where plain C
+ * ints do not need to survive the BPF verifier.
  *
- * Verifier note. `emitted` only ever feeds e->offset (a stored value), never a
- * branch or a copy length, so it stays "safety-irrelevant" and the loop body
- * verifies once instead of being simulated segment by segment.
+ * Verifier note. The running position decides both a branch and a copy length,
+ * so it lives in the pending map entry, not in this struct. A value loaded from
+ * a map is unknown to the verifier on every iteration, so the loop body converges
+ * at once instead of being simulated segment by segment.
  */
 struct writev_emit_ctx {
 	unsigned long long key;
-	unsigned long long emitted;
+	unsigned long long base;
+	unsigned long long end;
 };
+
+static long writev_walk_seg(unsigned int i, void *data)
+{
+	struct writev_emit_ctx *c = data;
+	struct statediff_vfs_pending *p;
+	const struct iovec *vec;
+	struct iovec seg;
+
+	p = bpf_map_lookup_elem(&pending_writev, &c->key);
+	if (!p)
+		return 1;
+	vec = (const struct iovec *)p->iov_ptr;
+	if (bpf_probe_read_user(&seg, sizeof(seg), &vec[i]) < 0) {
+		count_error(SD_VFS_ERROR_PAYLOAD_READ, 1);
+		return 1;
+	}
+	p->walked += seg.iov_len;
+	return 0;
+}
 
 static long writev_emit_seg(unsigned int i, void *data)
 {
@@ -916,8 +998,10 @@ static long writev_emit_seg(unsigned int i, void *data)
 	struct statediff_vfs_event *e;
 	const struct iovec *vec;
 	struct iovec seg;
-	unsigned long long base;
-	unsigned long long seg_len;
+	unsigned long long seg_start;
+	unsigned long long from;
+	unsigned long long to;
+	unsigned long long len;
 	unsigned int chunk;
 	int truncated;
 
@@ -931,15 +1015,24 @@ static long writev_emit_seg(unsigned int i, void *data)
 		return 1;
 	}
 
-	base = (unsigned long long)seg.iov_base;
-	seg_len = (unsigned long long)seg.iov_len;
-	// Empty segments are valid.
-	if (seg_len == 0)
+	seg_start = p->walked;
+	if (seg_start >= c->end)
+		return 1;
+	to = seg_start + seg.iov_len;
+	p->walked = to;
+	if (to > c->end)
+		to = c->end;
+	from = p->emitted;
+	if (from < seg_start)
+		from = seg_start;
+	// Empty segments are valid, and earlier ones may already have been sent.
+	if (from >= to)
 		return 0;
+	len = to - from;
 
-	truncated = seg_len > STATEDIFF_VFS_MAX_WRITE_DATA_LEN;
+	truncated = len > STATEDIFF_VFS_MAX_WRITE_DATA_LEN;
 	chunk = truncated ? STATEDIFF_VFS_MAX_WRITE_DATA_LEN :
-		(unsigned int)seg_len;
+		(unsigned int)len;
 	// This explicit check keeps the verifier's bound tight.
 	if (!chunk || chunk > STATEDIFF_VFS_MAX_WRITE_DATA_LEN)
 		return 1;
@@ -951,13 +1044,14 @@ static long writev_emit_seg(unsigned int i, void *data)
 	}
 	e = (struct statediff_vfs_event *)storage;
 
-	if (read_user_chunk(storage, chunk, (const void *)base) < 0) {
+	if (read_user_chunk(storage, chunk,
+			    (const char *)seg.iov_base + (from - seg_start)) < 0) {
 		count_error(SD_VFS_ERROR_PAYLOAD_READ, 1);
 		return 1;
 	}
 
 	fill_common(e, p, chunk);
-	e->offset = p->offset + c->emitted;
+	e->offset = c->base + from;
 	e->size = chunk;
 	e->data_len = chunk;
 	if (truncated)
@@ -968,77 +1062,303 @@ static long writev_emit_seg(unsigned int i, void *data)
 		count_error(SD_VFS_ERROR_RINGBUF_DROP, 1);
 		return 1;
 	}
-	c->emitted += chunk;
+	p->emitted = from + chunk;
 
 	return truncated ? 1 : 0;
+}
+
+static __always_inline void emit_writev_bytes(struct statediff_vfs_pending *p,
+					      unsigned long long key,
+					      unsigned long long base,
+					      unsigned long long end)
+{
+	struct writev_emit_ctx emit = {};
+	unsigned int segs = p->iov_segs;
+
+	if (segs > STATEDIFF_VFS_MAX_IOV_SEGS)
+		segs = STATEDIFF_VFS_MAX_IOV_SEGS;
+	emit.key = key;
+	emit.base = base;
+	emit.end = end;
+
+	p->base = base;
+	p->walked = 0;
+	bpf_loop(segs, writev_emit_seg, &emit, 0);
+
+	/*
+	 * A faithful capture reaches `end`. Falling short means data we could not
+	 * capture cleanly -- an oversized segment truncated above, a vlen past the
+	 * loop cap, or a mid-loop read/reserve failure -- so tally it as loss and
+	 * let userspace refuse the partial batch.
+	 */
+	if (p->emitted < end) {
+		count_error(SD_VFS_ERROR_WRITE_BYTES_DROPPED, end - p->emitted);
+		count_error(SD_VFS_ERROR_INTERNAL, 1);
+	}
+	p->emitted = end;
+}
+
+/*
+ * Runs at the exit of the function that copied `ret` bytes into the page cache,
+ * with the inode lock held. ki_pos has already been advanced past those bytes.
+ *
+ * The iov_iter says how many source bytes the syscall has consumed in total,
+ * which is more than `ret` when O_DIRECT wrote the first part and fell back to
+ * the page cache for the rest. Everything not sent yet is sent here.
+ */
+static __always_inline int write_locked(struct kiocb *iocb,
+					struct iov_iter *iter, long long ret)
+{
+	unsigned long long key = current_key();
+	struct statediff_vfs_pending *p;
+	struct file *file;
+	unsigned long long consumed;
+	unsigned long long end_offset;
+	unsigned int iter_type;
+	int vectored = 0;
+
+	if (ret <= 0)
+		return 0;
+	p = bpf_map_lookup_elem(&pending_write, &key);
+	if (!p) {
+		p = bpf_map_lookup_elem(&pending_writev, &key);
+		vectored = 1;
+	}
+	if (!p || !p->lock_ordered)
+		return 0;
+	file = BPF_CORE_READ(iocb, ki_filp);
+	if ((unsigned long long)file != p->target_ptr)
+		return 0;
+
+	consumed = BPF_CORE_READ(iter, iov_offset);
+	iter_type = BPF_CORE_READ(iter, iter_type);
+	if (iter_type != bpf_core_enum_value(enum iter_type, ITER_UBUF)) {
+		struct writev_emit_ctx walk = {};
+		unsigned long long left;
+		unsigned int segs;
+
+		/*
+		 * A single buffer is ITER_UBUF, for writev as well. Anything else
+		 * than a segment array here is a kernel this code does not know,
+		 * and guessing would record wrong bytes.
+		 */
+		left = BPF_CORE_READ(iter, nr_segs);
+		if (!vectored ||
+		    iter_type != bpf_core_enum_value(enum iter_type, ITER_IOVEC) ||
+		    left > p->iov_segs ||
+		    p->iov_segs > STATEDIFF_VFS_MAX_IOV_SEGS) {
+			count_error(SD_VFS_ERROR_INTERNAL, 1);
+			return 0;
+		}
+
+		// iov_offset is relative to the current segment, so add the rest.
+		segs = p->iov_segs - (unsigned int)left;
+		walk.key = key;
+		p->walked = 0;
+		bpf_loop(segs, writev_walk_seg, &walk, 0);
+		consumed += p->walked;
+	}
+
+	end_offset = BPF_CORE_READ(iocb, ki_pos);
+	if (consumed < (unsigned long long)ret || end_offset < consumed) {
+		count_error(SD_VFS_ERROR_INTERNAL, 1);
+		return 0;
+	}
+
+	if (!write_target_live(file, p)) {
+		p->base = end_offset - consumed;
+		p->emitted = consumed;
+		return 0;
+	}
+	if (vectored)
+		emit_writev_bytes(p, key, end_offset - consumed, consumed);
+	else
+		emit_write_bytes(p, end_offset - consumed, consumed);
+	return 0;
+}
+
+SEC("fexit/generic_perform_write")
+int BPF_PROG(handle_generic_perform_write_ret, struct kiocb *iocb,
+	     struct iov_iter *iter)
+{
+	__u64 ret = 0;
+
+	if (bpf_get_func_ret(ctx, &ret) < 0)
+		return 0;
+	return write_locked(iocb, iter, (long long)ret);
+}
+
+/*
+ * iomap_file_buffered_write() takes three arguments on Linux 6.9 and five on
+ * 6.17. Only the first two are named here, and the return value comes from
+ * bpf_get_func_ret() instead of its position behind the last argument.
+ */
+SEC("fexit/iomap_file_buffered_write")
+int BPF_PROG(handle_iomap_buffered_write_ret, struct kiocb *iocb,
+	     struct iov_iter *iter)
+{
+	__u64 ret = 0;
+
+	if (bpf_get_func_ret(ctx, &ret) < 0)
+		return 0;
+	return write_locked(iocb, iter, (long long)ret);
+}
+
+// Shared entry path. Remembers which file this thread is writing to.
+static __always_inline struct statediff_vfs_pending *save_write(struct file *file,
+								loff_t *pos)
+{
+	struct statediff_vfs_pending *p;
+	struct dentry *dentry;
+	loff_t offset = 0;
+
+	p = get_scratch(SD_VFS_OP_WRITE);
+	if (!p)
+		return 0;
+
+	dentry = BPF_CORE_READ(file, f_path.dentry);
+	if (!dentry_parent_key(dentry, &p->parent))
+		return 0;
+	if (!dir_is_tracked(&p->parent))
+		return 0;
+	if (!dentry_to_key(dentry, &p->object))
+		return 0;
+	// The name is deliberately not read here; see refresh_target().
+
+	if (pos)
+		bpf_probe_read_kernel(&offset, sizeof(offset), pos);
+	p->offset = offset;
+	p->target_ptr = (unsigned long long)file;
+	p->lock_ordered = inode_lock_ordered(BPF_CORE_READ(file, f_inode));
+	return p;
+}
+
+/*
+ * File offset of source byte 0 of a finished write. p->offset is *pos read at
+ * entry, but for an O_APPEND write that is the pre-write f_pos (typically 0),
+ * not where the bytes land -- the kernel only advances *pos to end-of-write
+ * during the write. Back out the true start as end - written. For a normal
+ * write that is just the entry offset, so this is always safe.
+ */
+static __always_inline unsigned long long write_base(
+	const struct statediff_vfs_pending *p, const void *pos,
+	unsigned long long written)
+{
+	loff_t end_offset = 0;
+
+	if (pos &&
+	    bpf_probe_read_kernel(&end_offset, sizeof(end_offset), pos) == 0 &&
+	    (unsigned long long)end_offset >= written)
+		return (unsigned long long)end_offset - written;
+	return p->offset;
+}
+
+/*
+ * The offset recorded under the lock must agree with the one the syscall
+ * reports. It would not on a kernel whose generic_perform_write() leaves ki_pos
+ * for its caller to advance (before Linux 6.5), so fail the batch there rather
+ * than ship writes at wrong offsets.
+ */
+static __always_inline void check_locked_base(
+	const struct statediff_vfs_pending *p, unsigned long long base,
+	unsigned long long written)
+{
+	if (p->emitted && p->emitted <= written && p->base != base)
+		count_error(SD_VFS_ERROR_INTERNAL, 1);
+}
+
+SEC("fentry/vfs_write")
+int BPF_PROG(handle_vfs_write, struct file *file, const char *buf,
+	     size_t count, loff_t *pos)
+{
+	unsigned long long key = current_key();
+	struct statediff_vfs_pending *p;
+
+	if (filtered_out() || !file)
+		return 0;
+
+	p = save_write(file, pos);
+	if (!p)
+		return 0;
+	p->size = count;
+	p->buf = buf;
+	if (bpf_map_update_elem(&pending_write, &key, p, BPF_ANY) < 0)
+		count_error(SD_VFS_ERROR_INTERNAL, 1);
+	return 0;
+}
+
+SEC("fexit/vfs_write")
+int BPF_PROG(handle_vfs_write_ret, struct file *file, const char *buf,
+	     size_t count, loff_t *pos, ssize_t ret)
+{
+	unsigned long long key = current_key();
+	struct statediff_vfs_pending *p;
+	unsigned long long base;
+
+	p = bpf_map_lookup_elem(&pending_write, &key);
+	if (!p)
+		return 0;
+	if (ret > 0) {
+		base = write_base(p, pos, ret);
+		check_locked_base(p, base, ret);
+		if (p->emitted < (unsigned long long)ret &&
+		    write_target_live(file, p))
+			emit_write_bytes(p, base, ret);
+	}
+	bpf_map_delete_elem(&pending_write, &key);
+	return 0;
+}
+
+/*
+ * writev(2) and pwritev(2) never pass through vfs_write. They reach the file's
+ * ->write_iter via do_writev() -> vfs_writev() -> do_iter_write(), all of which
+ * are static (inlined) on this kernel and so invisible to fentry. vfs_writev()
+ * is the one symbol that still resolves in kallsyms, and it carries the raw
+ * user iovec, so attach a k(ret)probe there -- otherwise vectored writes (e.g.
+ * PostgreSQL flushing multiple WAL pages with pwritev) are silently missed and
+ * replay leaves those files empty. The entry probe only stashes the iovec
+ * pointer, the file-position pointer, and the segment count, because the exit
+ * probe sees nothing but the return value.
+ */
+SEC("kprobe/vfs_writev")
+int BPF_KPROBE(handle_vfs_writev, struct file *file, const struct iovec *vec,
+	       unsigned long vlen, loff_t *pos)
+{
+	unsigned long long key = current_key();
+	struct statediff_vfs_pending *p;
+
+	if (filtered_out() || !file || !vec)
+		return 0;
+
+	p = save_write(file, pos);
+	if (!p)
+		return 0;
+	p->pos_ptr = (unsigned long long)pos;
+	p->iov_ptr = (unsigned long long)vec;
+	p->iov_segs = vlen;
+
+	if (bpf_map_update_elem(&pending_writev, &key, p, BPF_ANY) < 0)
+		count_error(SD_VFS_ERROR_INTERNAL, 1);
+	return 0;
 }
 
 SEC("kretprobe/vfs_writev")
 int BPF_KRETPROBE(handle_vfs_writev_ret, ssize_t ret)
 {
 	unsigned long long key = current_key();
-	unsigned long long written;
 	struct statediff_vfs_pending *p;
-	struct writev_emit_ctx emit = {};
-	unsigned int segs;
+	unsigned long long base;
 
 	p = bpf_map_lookup_elem(&pending_writev, &key);
 	if (!p)
 		return 0;
-	if (ret <= 0) {
-		bpf_map_delete_elem(&pending_writev, &key);
-		return 0;
+	if (ret > 0) {
+		base = write_base(p, (const void *)p->pos_ptr, ret);
+		check_locked_base(p, base, ret);
+		if (p->emitted < (unsigned long long)ret &&
+		    write_target_live((struct file *)p->target_ptr, p))
+			emit_writev_bytes(p, key, base, ret);
 	}
-	if (write_target_unlinked((struct file *)p->file_ptr) ||
-	    !refresh_write_target((struct file *)p->file_ptr, p)) {
-		bpf_map_delete_elem(&pending_writev, &key);
-		return 0;
-	}
-
-	written = (unsigned long long)ret;
-	segs = p->iov_segs;
-	if (segs > STATEDIFF_VFS_MAX_IOV_SEGS)
-		segs = STATEDIFF_VFS_MAX_IOV_SEGS;
-
-	/*
-	 * Correct the start offset before splitting into segments. p->offset is
-	 * *pos read at entry, but for an O_APPEND write that is the pre-write
-	 * f_pos (typically 0), not where the bytes land -- the kernel only
-	 * advances *pos to end-of-write during the write. Re-read it via the
-	 * stashed pointer (a kretprobe has no args of its own) and back out the
-	 * true start as end - written. For a normal write, end - written is just
-	 * the entry offset, so this is always safe. Mirrors handle_vfs_write_ret.
-	 */
-	if (p->pos_ptr) {
-		long long end_offset = 0;
-
-		if (bpf_probe_read_kernel(&end_offset, sizeof(end_offset),
-					  (void *)p->pos_ptr) == 0 &&
-		    (unsigned long long)end_offset >= written)
-			p->offset = (unsigned long long)end_offset - written;
-	}
-
-	emit.key = key;
-	emit.emitted = 0;
-
-	bpf_loop(segs, writev_emit_seg, &emit, 0);
-
-	/*
-	 * emitted is the total bytes captured across all segments, and a faithful
-	 * full writev makes that equal the return value. Any mismatch is data we
-	 * could not capture cleanly -- an oversized segment truncated above, a
-	 * vlen past the loop cap, a short write (over-capture), or a mid-loop
-	 * read/reserve failure -- so tally it as loss and let userspace refuse
-	 * the partial batch.
-	 */
-	if (emit.emitted != written) {
-		unsigned long long lost = emit.emitted > written ?
-			emit.emitted - written : written - emit.emitted;
-
-		count_error(SD_VFS_ERROR_WRITE_BYTES_DROPPED, lost);
-		count_error(SD_VFS_ERROR_INTERNAL, 1);
-	}
-
 	bpf_map_delete_elem(&pending_writev, &key);
 	return 0;
 }
@@ -1075,9 +1395,38 @@ int BPF_PROG(handle_do_truncate, struct mnt_idmap *idmap, struct dentry *dentry,
 	}
 
 	p->size = length;
+	p->target_ptr = (unsigned long long)dentry;
+	p->lock_ordered = inode_lock_ordered(BPF_CORE_READ(dentry, d_inode));
 	if (bpf_map_update_elem(&pending_truncate, &key, p, BPF_ANY) < 0)
 		count_error(SD_VFS_ERROR_INTERNAL, 1);
 	return 0;
+}
+
+/*
+ * do_truncate() holds the inode lock only around notify_change(), so TRUNCATE is
+ * sent when that returns. chmod, chown, and utimes come through here too, but
+ * without a pending truncate they are ignored. Removing the pending entry is
+ * what keeps fexit/do_truncate from sending the event again.
+ */
+SEC("fexit/notify_change")
+int BPF_PROG(handle_notify_change_ret, struct mnt_idmap *idmap,
+	     struct dentry *dentry, struct iattr *attr,
+	     struct inode **delegated_inode, int ret)
+{
+	unsigned long long key = current_key();
+	struct statediff_vfs_pending *p;
+
+	p = bpf_map_lookup_elem(&pending_truncate, &key);
+	if (!p || !p->lock_ordered ||
+	    p->target_ptr != (unsigned long long)dentry)
+		return 0;
+
+	if (ret < 0 || inode_unlinked(BPF_CORE_READ(dentry, d_inode)) ||
+	    !refresh_target(dentry, p)) {
+		bpf_map_delete_elem(&pending_truncate, &key);
+		return 0;
+	}
+	return emit_pending_event(&pending_truncate, ret);
 }
 
 SEC("fexit/do_truncate")
@@ -1085,6 +1434,13 @@ int BPF_PROG(handle_do_truncate_ret, struct mnt_idmap *idmap,
 	     struct dentry *dentry, loff_t length, unsigned int time_attrs,
 	     struct file *filp, int ret)
 {
+	unsigned long long key = current_key();
+
+	// Replay would recreate a file that has no name left.
+	if (dentry && inode_unlinked(BPF_CORE_READ(dentry, d_inode))) {
+		bpf_map_delete_elem(&pending_truncate, &key);
+		return 0;
+	}
 	return emit_pending_event(&pending_truncate, ret);
 }
 
@@ -1128,8 +1484,74 @@ int BPF_PROG(handle_vfs_fallocate, struct file *file, int mode, loff_t offset,
 	p->mode = (unsigned int)mode;
 	p->offset = offset;
 	p->size = len;
+	p->target_ptr = (unsigned long long)file;
+	p->lock_ordered = inode_lock_ordered(BPF_CORE_READ(file, f_inode));
 	if (bpf_map_update_elem(&pending_fallocate, &key, p, BPF_ANY) < 0)
 		count_error(SD_VFS_ERROR_INTERNAL, 1);
+	return 0;
+}
+
+static __always_inline int fallocate_zeroes_range(unsigned int mode)
+{
+	return mode == FALLOC_FL_ZERO_RANGE ||
+	       mode == (FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE) ||
+	       mode == (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE);
+}
+
+/*
+ * No shared function ends a fallocate with the inode lock held, but ext4, F2FS,
+ * and XFS all call file_modified() after taking the lock and before touching the
+ * file. The event is therefore sent here as tentative, which fixes its place
+ * among the other mutations, and fexit/vfs_fallocate commits or aborts it.
+ */
+SEC("fexit/file_modified")
+int BPF_PROG(handle_file_modified_ret, struct file *file, int ret)
+{
+	unsigned long long key = current_key();
+	struct statediff_vfs_pending *p;
+	struct statediff_vfs_event *e;
+	unsigned long long i_size;
+	unsigned long long end;
+	struct inode *inode;
+
+	p = bpf_map_lookup_elem(&pending_fallocate, &key);
+	if (!p || !p->lock_ordered || p->tentative || ret ||
+	    p->target_ptr != (unsigned long long)file)
+		return 0;
+	if (p->mode && !fallocate_zeroes_range(p->mode))
+		return 0;
+	inode = BPF_CORE_READ(file, f_inode);
+	if (!inode)
+		return 0;
+	if (inode_unlinked(inode) ||
+	    !refresh_target(BPF_CORE_READ(file, f_path.dentry), p)) {
+		bpf_map_delete_elem(&pending_fallocate, &key);
+		return 0;
+	}
+
+	e = reserve_empty_event();
+	if (!e) {
+		count_error(SD_VFS_ERROR_RINGBUF_DROP, 1);
+		bpf_map_delete_elem(&pending_fallocate, &key);
+		return 0;
+	}
+	fill_common(e, p, 0);
+	e->mode = 0;
+	e->cookie = key;
+	e->flags = SD_VFS_EVENT_F_TENTATIVE;
+	if (p->mode) {
+		e->op = SD_VFS_OP_ZERO_RANGE;
+		if (p->mode & FALLOC_FL_KEEP_SIZE)
+			e->flags |= SD_VFS_ZERO_RANGE_F_KEEP_SIZE;
+	} else {
+		// The size this call will leave behind, if it succeeds.
+		i_size = BPF_CORE_READ(inode, i_size);
+		end = p->offset + p->size;
+		e->offset = 0;
+		e->size = end > i_size ? end : i_size;
+	}
+	bpf_ringbuf_submit(e, 0);
+	p->tentative = 1;
 	return 0;
 }
 
@@ -1144,23 +1566,40 @@ int BPF_PROG(handle_vfs_fallocate_ret, struct file *file, int mode,
 	p = bpf_map_lookup_elem(&pending_fallocate, &key);
 	if (!p)
 		return 0;
-	if (ret < 0) {
+	if (p->tentative) {
+		emit_control(ret < 0 ? SD_VFS_OP_FALLOC_ABORT :
+			     SD_VFS_OP_FALLOC_COMMIT, key, ret, 0);
 		bpf_map_delete_elem(&pending_fallocate, &key);
 		return 0;
 	}
-	if (p->mode == FALLOC_FL_ZERO_RANGE ||
-	    p->mode == (FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE) ||
-	    p->mode == (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)) {
+	if (ret < 0 || write_target_unlinked(file)) {
+		bpf_map_delete_elem(&pending_fallocate, &key);
+		return 0;
+	}
+	if (p->mode != 0 && !fallocate_zeroes_range(p->mode)) {
+		count_error(SD_VFS_ERROR_FALLOCATE_UNSUPPORTED, 1);
+		bpf_map_delete_elem(&pending_fallocate, &key);
+		return 0;
+	}
+	if (p->lock_ordered) {
+		/*
+		 * Success without file_modified() means nothing changed. ext4 on
+		 * Linux 6.9 does that for a hole that starts past the end of the
+		 * file. Sending it now, without the lock, could zero bytes that
+		 * another thread has appended since. No other mode has such a
+		 * shortcut.
+		 */
+		if (!(p->mode & FALLOC_FL_PUNCH_HOLE))
+			count_error(SD_VFS_ERROR_INTERNAL, 1);
+		bpf_map_delete_elem(&pending_fallocate, &key);
+		return 0;
+	}
+	if (p->mode != 0) {
 		p->op = SD_VFS_OP_ZERO_RANGE;
 		p->flags = p->mode & FALLOC_FL_KEEP_SIZE ?
 			SD_VFS_ZERO_RANGE_F_KEEP_SIZE : 0;
 		p->mode = 0;
 		return emit_pending_event(&pending_fallocate, ret);
-	}
-	if (p->mode != 0) {
-		count_error(SD_VFS_ERROR_FALLOCATE_UNSUPPORTED, 1);
-		bpf_map_delete_elem(&pending_fallocate, &key);
-		return 0;
 	}
 
 	inode = BPF_CORE_READ(file, f_inode);
@@ -1169,7 +1608,6 @@ int BPF_PROG(handle_vfs_fallocate_ret, struct file *file, int mode,
 		bpf_map_delete_elem(&pending_fallocate, &key);
 		return 0;
 	}
-	p->mode = 0;
 	p->offset = 0;
 	p->size = BPF_CORE_READ(inode, i_size);
 	return emit_pending_event(&pending_fallocate, ret);
@@ -1598,28 +2036,6 @@ static long dio_emit_seg(unsigned int i, void *data)
 	return 0;
 }
 
-// Emit a payload-free state transition for one userspace cookie.
-static __always_inline int dio_emit_control(unsigned int op,
-					    unsigned long long cookie,
-					    long long ret,
-					    unsigned long long size)
-{
-	struct statediff_vfs_event *e;
-
-	e = reserve_empty_event();
-	if (!e) {
-		count_error(SD_VFS_ERROR_RINGBUF_DROP, 1);
-		return -1;
-	}
-	__builtin_memset(e, 0, STATEDIFF_VFS_EVENT_HEADER_LEN);
-	e->op = op;
-	e->ret = ret;
-	e->cookie = cookie;
-	e->size = size;
-	bpf_ringbuf_submit(e, 0);
-	return 0;
-}
-
 /*
  * Emit a DIO_COMPLETE for a registered write, resolving the target path from the
  * kiocb's file at completion time. ki_filp is still valid here (fput runs after
@@ -1764,14 +2180,13 @@ int BPF_PROG(handle_io_submit_one_exit, struct kioctx *ioctx,
 		emitted = c.emitted;
 	}
 
-	if (dio_emit_control(SD_VFS_OP_DIO_SUBMIT_DONE, cookie, 0,
-			     emitted) < 0)
+	if (emit_control(SD_VFS_OP_DIO_SUBMIT_DONE, cookie, 0, emitted) < 0)
 		bpf_map_delete_elem(&dio_inflight, &cookie);
 	return 0;
 
 abort:
 	bpf_map_delete_elem(&dio_inflight, &cookie);
-	dio_emit_control(SD_VFS_OP_DIO_ABORT, cookie, -1, emitted);
+	emit_control(SD_VFS_OP_DIO_ABORT, cookie, -1, emitted);
 	return 0;
 }
 
