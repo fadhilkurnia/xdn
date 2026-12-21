@@ -220,7 +220,7 @@ public class BlueGreenPrimaryBackupManager<NodeIDType> {
     }
   }
 
-  private record SnpApplyItem(String filename, int count, boolean isLargeDiff, byte[] diff) {}
+  private record SnpApplyItem(String filename, int count, boolean isLargeDiff, byte[] diff, String primaryID) {}
 
   /** A committed stop request, queued for the dispatcher thread. */
   private record StopEvent(XdnStopRequest stop) {}
@@ -490,7 +490,8 @@ public class BlueGreenPrimaryBackupManager<NodeIDType> {
     if (difference == 1) {
       snpApplyQueues
               .get(serviceName)
-              .add(new SnpApplyItem(p.getDiffFilename(), count, p.isLargeDiff(), p.getStateDiff()));
+              .add(new SnpApplyItem(
+                      p.getDiffFilename(), count, p.isLargeDiff(), p.getStateDiff(), p.getPrimaryID()));
       cmtStateDiffCount.put(serviceName, count);
     } else if (difference > 1) {
       // A diff was lost. Try to become the primary. One proposal is enough while one is pending.
@@ -514,7 +515,16 @@ public class BlueGreenPrimaryBackupManager<NodeIDType> {
   // Apply thread. Applies committed diffs to snp/ in order, one per service.
   // -------------------------------------------------------------------------
 
-  private static final int LARGE_DIFF_MAX_WAIT_MS = 30_000;
+  private static final int FETCH_RETRY_MS = 5_000;
+
+  // Services whose apply thread is transferring a large diff right now
+  private final Set<String> fetching = ConcurrentHashMap.newKeySet();
+
+  private enum FetchResult {
+    FETCHED,
+    MISSING,
+    UNREACHABLE
+  }
 
   private void startApplyThread(String serviceName) {
     stopApplyThread(serviceName);
@@ -541,16 +551,12 @@ public class BlueGreenPrimaryBackupManager<NodeIDType> {
               throw new IllegalStateException("failed to save " + item.filename());
             }
           } else {
-            // The scp from the primary may still be in flight on this node.
             String prpPath = app.getPrpDiffFilePath(serviceName, item.filename());
-            for (int waited = 0; !new File(prpPath).exists(); waited += 500) {
-              if (waited >= LARGE_DIFF_MAX_WAIT_MS) {
-                throw new IllegalStateException("large diff not found " + prpPath);
-              }
-              Thread.sleep(500);
+            if (!new File(prpPath).exists()) {
+              fetchDiff(serviceName, item.primaryID(), item.filename(), prpPath);
             }
-            if (!app.movePrpDiffToCmtDiff(serviceName, item.filename())) {
-              throw new IllegalStateException("failed to move " + item.filename());
+            if (!app.linkPrpDiffToCmtDiff(serviceName, item.filename())) {
+              throw new IllegalStateException("failed to link " + item.filename());
             }
           }
 
@@ -589,6 +595,79 @@ public class BlueGreenPrimaryBackupManager<NodeIDType> {
       }
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
+    }
+  }
+
+  /**
+   * Gets a committed large diff from another replica, the proposer first. Retries while any replica
+   * is unreachable. Throws when every other replica answers that it does not have the file.
+   */
+  private void fetchDiff(String serviceName, String primaryID, String filename, String destPath)
+          throws InterruptedException {
+    // A push from the primary may still finish while this is retrying
+    while (!new File(destPath).exists()) {
+      List<NodeIDType> sources = new ArrayList<>();
+      for (NodeIDType node : replicaGroups.getOrDefault(serviceName, Set.of())) {
+        if (node.equals(myNodeID)) continue;
+        if (node.toString().equals(primaryID)) sources.add(0, node);
+        else sources.add(node);
+      }
+
+      boolean unreachable = false;
+      for (NodeIDType source : sources) {
+        FetchResult result = fetchFrom(serviceName, source, filename, destPath);
+        if (result == FetchResult.FETCHED) return;
+        if (result == FetchResult.UNREACHABLE) unreachable = true;
+      }
+
+      if (!unreachable && !new File(destPath).exists()) {
+        throw new IllegalStateException("no replica has " + filename);
+      }
+      logger.log(Level.WARNING, "{0}:PBM retrying the fetch of {1}", new Object[] {myNodeID, filename});
+      Thread.sleep(FETCH_RETRY_MS);
+    }
+  }
+
+  private FetchResult fetchFrom(
+          String serviceName, NodeIDType source, String filename, String destPath) {
+    @SuppressWarnings("unchecked")
+    NodeConfig<NodeIDType> nodeConfig = (NodeConfig<NodeIDType>) unstringer;
+    String ip = nodeConfig.getNodeAddress(source).getHostAddress();
+    String srcPath =
+            app.getPrpDiffFilePath(source.toString().toLowerCase(), serviceName, filename);
+    boolean local = isLocal(ip);
+    String ssh = sshCommand();
+
+    if (local) {
+      if (!new File(srcPath).exists()) return FetchResult.MISSING;
+    } else {
+      List<String> check = new ArrayList<>(List.of(ssh.split(" ")));
+      check.addAll(List.of(ip, "test", "-f", srcPath));
+      int code = Shell.runCommand(check);
+      if (code == 1) return FetchResult.MISSING;
+      if (code != 0) return FetchResult.UNREACHABLE;
+    }
+
+    List<String> copy = new ArrayList<>(List.of("rsync", "--fsync", "--mkpath"));
+    if (local) {
+      copy.addAll(List.of(srcPath, destPath));
+    } else {
+      copy.addAll(List.of("-e", ssh, ip + ":" + srcPath, destPath));
+    }
+    String destDir = destPath.substring(0, destPath.lastIndexOf('/') + 1);
+
+    fetching.add(serviceName);
+    try {
+      if (Shell.runCommand(copy) != 0 || Shell.runCommand(List.of("sync", destDir)) != 0) {
+        return FetchResult.UNREACHABLE;
+      }
+      logger.log(
+              Level.WARNING,
+              "{0}:PBM fetched {1} from {2}",
+              new Object[] {myNodeID, filename, source});
+      return FetchResult.FETCHED;
+    } finally {
+      fetching.remove(serviceName);
     }
   }
 
@@ -928,8 +1007,8 @@ public class BlueGreenPrimaryBackupManager<NodeIDType> {
       }
 
       String localPath = app.getPrpDiffFilePath(serviceName, filename);
-      if (!scpToBackups(serviceName, localPath, filename)) {
-        throw new IllegalStateException("scp failed for " + filename);
+      if (!rsyncToBackups(serviceName, localPath, filename)) {
+        throw new IllegalStateException("no majority holds " + filename);
       }
 
       packet =
@@ -1121,9 +1200,14 @@ public class BlueGreenPrimaryBackupManager<NodeIDType> {
   }
 
   private void waitForSnpCatchUp(String serviceName) {
-    long deadline = System.currentTimeMillis() + SNP_CATCH_UP_TIMEOUT_MS;
+    // Time spent transferring a missing diff does not count against the timeout
+    long left = SNP_CATCH_UP_TIMEOUT_MS;
+    long last = System.currentTimeMillis();
     while (snpStateDiffCount.get(serviceName) < cmtStateDiffCount.get(serviceName)) {
-      if (System.currentTimeMillis() > deadline) {
+      long now = System.currentTimeMillis();
+      if (!fetching.contains(serviceName)) left -= now - last;
+      last = now;
+      if (left < 0) {
         throw new IllegalStateException(
                 "snp/ did not catch up to the committed diffs for " + serviceName);
       }
@@ -1659,83 +1743,95 @@ public class BlueGreenPrimaryBackupManager<NodeIDType> {
     return true;
   }
 
-  private boolean scpToBackups(String serviceName, String localPath, String filename) {
-    Set<NodeIDType> nodes = replicaGroups.get(serviceName);
-    if (nodes == null) return true;
+  private static final String SSH_OPTS =
+          "-o StrictHostKeyChecking=no -o BatchMode=yes -o ConnectTimeout=5"
+                  + " -o ServerAliveInterval=5 -o ServerAliveCountMax=3";
 
-    String sshKey =
-        edu.umass.cs.utils.Config.getGlobalString(
-            edu.umass.cs.gigapaxos.PaxosConfig.PC.SSH_KEY_PATH);
+  /**
+   * Copies a large diff to the backups. Returns true once floor(n/2) of them hold it on disk, which
+   * together with the primary's own copy is a majority. The other copies keep running.
+   */
+  private boolean rsyncToBackups(String serviceName, String localPath, String filename)
+          throws InterruptedException {
+    Set<NodeIDType> nodes = replicaGroups.get(serviceName);
+    if (nodes == null) return false;
 
     // Cast unstringer to NodeConfig to get IP addresses
     @SuppressWarnings("unchecked")
     NodeConfig<NodeIDType> nodeConfig = (NodeConfig<NodeIDType>) unstringer;
 
-    // Run scp to all backup nodes in parallel
-    java.util.List<java.util.concurrent.Future<Boolean>> futures = new java.util.ArrayList<>();
-    java.util.concurrent.ExecutorService scpPool =
-        java.util.concurrent.Executors.newFixedThreadPool(nodes.size());
-
+    int needed = nodes.size() / 2;
+    int total = 0;
+    CompletionService<Boolean> copies = new ExecutorCompletionService<>(backgroundThreadPool);
     for (NodeIDType node : nodes) {
       if (node.equals(myNodeID)) continue; // skip self
 
-      java.net.InetAddress addr = nodeConfig.getNodeAddress(node);
-      String ip = addr.getHostAddress();
+      String ip = nodeConfig.getNodeAddress(node).getHostAddress();
       String destPath =
-          app.getPrpDiffFilePath(node.toString().toLowerCase(), serviceName, filename);
-      String destDir = destPath.substring(0, destPath.lastIndexOf('/') + 1);
-
-      futures.add(
-          scpPool.submit(
-              () -> {
-                String cmd;
-                if (ip.equals("127.0.0.1") || ip.equals("localhost")) {
-                  // Same machine: use cp
-                  Shell.runCommand("mkdir -p " + destDir);
-                  cmd = String.format("cp %s %s", localPath, destPath);
-                } else {
-                  // Remote machine: use scp
-                  String scpOpts =
-                      (sshKey != null && !sshKey.isBlank())
-                          ? "-i " + sshKey + " -o StrictHostKeyChecking=no"
-                          : "-o StrictHostKeyChecking=no";
-                  String mkdirCmd = String.format("ssh %s %s mkdir -p %s", scpOpts, ip, destDir);
-                  int mkdirCode = Shell.runCommand(mkdirCmd);
-                  if (mkdirCode != 0) {
-                    logger.log(
-                        Level.WARNING,
-                        "{0}:PBM scpToBackups remote mkdir failed exit={1} cmd={2}",
-                        new Object[] {myNodeID, mkdirCode, mkdirCmd});
-                  }
-                  cmd = String.format("scp %s %s %s:%s", scpOpts, localPath, ip, destPath);
-                }
-                logger.log(
-                    Level.WARNING, "{0}:PBM scpToBackups cmd={1}", new Object[] {myNodeID, cmd});
-                int code = Shell.runCommand(cmd);
-                if (code != 0) {
-                  logger.log(
-                      Level.SEVERE,
-                      "{0}:PBM scpToBackups failed exit={1} cmd={2}",
-                      new Object[] {myNodeID, code, cmd});
-                }
-                return code == 0;
-              }));
+              app.getPrpDiffFilePath(node.toString().toLowerCase(), serviceName, filename);
+      copies.submit(() -> copyToBackup(ip, localPath, destPath));
+      total++;
     }
 
-    scpPool.shutdown();
-    boolean allOk = true;
-    for (java.util.concurrent.Future<Boolean> f : futures) {
+    int succeeded = 0;
+    int failed = 0;
+    while (succeeded < needed) {
+      if (total - failed < needed) return false; // a majority can no longer be reached
       try {
-        if (!f.get()) allOk = false;
-      } catch (Exception e) {
-        logger.log(
-            Level.SEVERE,
-            "{0}:PBM scpToBackups exception: {1}",
-            new Object[] {myNodeID, e.getMessage()});
-        allOk = false;
+        if (copies.take().get()) succeeded++;
+        else failed++;
+      } catch (ExecutionException e) {
+        logger.log(Level.SEVERE, myNodeID + ":PBM copy of " + filename + " failed", e);
+        failed++;
       }
     }
-    return allOk;
+    logger.log(Level.WARNING, "{0}:PBM {1} is on a majority", new Object[] {myNodeID, filename});
+    return true;
+  }
+
+  private static boolean isLocal(String ip) {
+    return ip.equals("127.0.0.1") || ip.equals("localhost");
+  }
+
+  private static String sshCommand() {
+    String sshKey = Config.getGlobalString(PaxosConfig.PC.SSH_KEY_PATH);
+    return "ssh " + (sshKey != null && !sshKey.isBlank() ? "-i " + sshKey + " " : "") + SSH_OPTS;
+  }
+
+  /** Returns true only if the file and its directory entry are both on the backup's disk. */
+  private boolean copyToBackup(String ip, String localPath, String destPath) {
+    String destDir = destPath.substring(0, destPath.lastIndexOf('/') + 1);
+    boolean local = isLocal(ip);
+    String ssh = sshCommand();
+
+    // rsync writes to a temporary file and renames it, so the final name is never half written
+    List<String> copy = new ArrayList<>(List.of("rsync", "--fsync", "--mkpath"));
+    List<String> syncDir = new ArrayList<>();
+    if (local) {
+      copy.addAll(List.of(localPath, destPath));
+    } else {
+      copy.addAll(List.of("-e", ssh, localPath, ip + ":" + destPath));
+      syncDir.addAll(List.of(ssh.split(" ")));
+      syncDir.add(ip);
+    }
+    syncDir.addAll(List.of("sync", destDir));
+
+    try {
+      for (List<String> cmd : List.of(copy, syncDir)) {
+        int code = Shell.runCommand(cmd);
+        if (code != 0) {
+          logger.log(
+                  Level.WARNING,
+                  "{0}:PBM copy to backup failed exit={1} cmd={2}",
+                  new Object[] {myNodeID, code, String.join(" ", cmd)});
+          return false;
+        }
+      }
+      return true;
+    } catch (RuntimeException e) {
+      logger.log(Level.WARNING, myNodeID + ":PBM copy to " + ip + " failed", e);
+      return false;
+    }
   }
 
   // =========================================================================
