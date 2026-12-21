@@ -149,18 +149,20 @@ function do_distributed_initialization() {
   fi
 
   # Optional profiles. Plain dist-init only installs what an XDN host needs at
-  # runtime (Docker, Java 21 runtime, rsync, FUSE runtime, swarm) and uploads
-  # artifacts prebuilt on the driver; nothing is compiled on the hosts.
+  # runtime (Docker, Java 21 runtime, rsync, state-diff runtimes, swarm) and uploads
+  # artifacts prebuilt on the driver while compiling nothing on the hosts.
   local WITH_FUSE=0
+  local WITH_EBPF=0
   local WITH_BASELINES=0
   for ARG in "$@"; do
     case $ARG in
     --with-fuse) WITH_FUSE=1 ;;
+    --with-ebpf) WITH_EBPF=1 ;;
     --with-baselines) WITH_BASELINES=1 ;;
     dist-init | -config=* | -ssh-key=* | -username=*) ;;
     *)
       echo "Unknown dist-init argument '$ARG'." >&2
-      echo "Valid flags: --with-fuse, --with-baselines" >&2
+      echo "Valid flags: --with-fuse, --with-ebpf, --with-baselines" >&2
       exit 1
       ;;
     esac
@@ -183,7 +185,7 @@ function do_distributed_initialization() {
     echo "   - $ip"
   done
   echo " - parallel workers  : ${#unique_ips[@]}"
-  echo " - profiles          : core$([ $WITH_FUSE -eq 1 ] && echo ' +fuse')$([ $WITH_BASELINES -eq 1 ] && echo ' +baselines')"
+  echo " - profiles          : core$([ $WITH_FUSE -eq 1 ] && echo ' +fuse')$([ $WITH_EBPF -eq 1 ] && echo ' +ebpf')$([ $WITH_BASELINES -eq 1 ] && echo ' +baselines')"
   echo ""
 
   # Discover each host's CPU architecture so the driver can verify it holds
@@ -203,7 +205,7 @@ function do_distributed_initialization() {
   done
   echo " - host architectures: ${arches[*]}"
 
-  if ! preflight_artifacts "$WITH_FUSE" "${arches[@]}"; then
+  if ! preflight_artifacts "$WITH_FUSE" "$WITH_EBPF" "${arches[@]}"; then
     exit 1
   fi
   echo ""
@@ -253,6 +255,15 @@ function do_distributed_initialization() {
         progress_line "$machine" "[install-fuse] ok"
       fi
 
+      if [ $WITH_EBPF -eq 1 ]; then
+        progress_line "$machine" "[install-ebpf] start"
+        install_ebpf_toolchain "$machine" "$SSH_KEY" "$USERNAME" || {
+          progress_line "$machine" "[install-ebpf] FAILED"
+          exit 1
+        }
+        progress_line "$machine" "[install-ebpf] ok"
+      fi
+
       if [ $WITH_BASELINES -eq 1 ]; then
         progress_line "$machine" "[install-baselines] start"
         install_baseline_dependencies "$machine" "$SSH_KEY" "$USERNAME" "${host_arch[$machine]}" || {
@@ -263,7 +274,7 @@ function do_distributed_initialization() {
       fi
 
       progress_line "$machine" "[upload] start"
-      upload_binaries "$machine" "$SSH_KEY" "$USERNAME" "${host_arch[$machine]}" "$WITH_FUSE" || {
+      upload_binaries "$machine" "$SSH_KEY" "$USERNAME" "${host_arch[$machine]}" "$WITH_FUSE" "$WITH_EBPF" || {
         progress_line "$machine" "[upload] FAILED"
         exit 1
       }
@@ -867,15 +878,17 @@ function elf_arch() {
 
 # preflight_artifacts verifies, on the driver, that every artifact plain dist-init
 # uploads exists and was built for the hosts' architecture: the gigapaxos jar,
-# the xdn CLI binary, and the fuselog/fuserust state-diff binaries. These are hard
-# requirements (hosts never compile anything), so any problem prints the build
-# recipe and fails the whole dist-init before a single host is touched.
+# the xdn CLI binary, and the FUSE and eBPF state-diff binaries. These are hard
+# requirements unless their remote-build flags are set. Any problem prints the
+# build recipe and fails the whole dist-init before a single host is touched.
 # arg-1: 1 if --with-fuse was given (fuselog is then built on the hosts, so the
 #        prebuilt fuselog binaries are not required on the driver)
-# arg-2..: distinct host architectures (amd64|arm64)
+# arg-2 selects an eBPF build on the hosts
+# remaining args are distinct host architectures (amd64|arm64)
 function preflight_artifacts() {
   local with_fuse=$1
-  shift
+  local with_ebpf=$2
+  shift 2
   local arches=("$@")
   local problems=()
   local jar_dir="$XDN_SRC_PATH/jars"
@@ -914,11 +927,37 @@ function preflight_artifacts() {
     done
   fi
 
+  # (4) eBPF capture + apply binaries, Linux ELF for every host architecture
+  if [ "$with_ebpf" -ne 1 ]; then
+    if [ ${#arches[@]} -gt 1 ]; then
+      problems+=("eBPF     : hosts mix architectures (${arches[*]}) but bin/ holds one build; run dist-init per architecture or use --with-ebpf")
+    fi
+    for b in statediff_vfs statediff_apply_vfs; do
+      local got
+      got=$(elf_arch "$bin_dir/$b")
+      if [ "$got" != "${arches[0]}" ]; then
+        problems+=("eBPF     : bin/$b is $got, need linux/${arches[0]}")
+      fi
+    done
+  fi
+
   if [ ${#problems[@]} -eq 0 ]; then
+    local verified="jar, xdn cli"
+    local remote_builds=()
     if [ "$with_fuse" -eq 1 ]; then
-      echo " - artifacts         : jar, xdn cli verified for ${arches[*]} (fuselog/fuserust built on hosts)"
+      remote_builds+=("fuselog/fuserust")
     else
-      echo " - artifacts         : jar, xdn cli, fuselog/fuserust verified for ${arches[*]}"
+      verified="$verified, fuselog/fuserust"
+    fi
+    if [ "$with_ebpf" -eq 1 ]; then
+      remote_builds+=("eBPF")
+    else
+      verified="$verified, eBPF"
+    fi
+    if [ ${#remote_builds[@]} -gt 0 ]; then
+      echo " - artifacts         : $verified verified for ${arches[*]} (${remote_builds[*]} built on hosts)"
+    else
+      echo " - artifacts         : $verified verified for ${arches[*]}"
     fi
     return 0
   fi
@@ -940,10 +979,13 @@ function preflight_artifacts() {
                                     #    (apt install build-essential pkg-config libfuse3-dev libzstd-dev
                                     #     + rustup); on a macOS driver build them on one of the hosts
                                     #    and copy the four binaries into bin/.
+    ./bin/build_xdn_ebpf.sh          # -> bin/statediff_vfs, statediff_apply_vfs
+                                    #    Linux only, on a machine with the SAME architecture as the hosts
+                                    #    (needs clang, libelf-dev, zlib1g-dev, and kernel BTF).
 
-  Alternatively pass --with-fuse to install the FUSE build toolchain on every host and
-  compile fuselog/fuserust there from the uploaded source (slower, but needs no prebuilt
-  fuselog binaries on the driver).
+  Alternatively pass --with-fuse and/or --with-ebpf to install the corresponding build
+  toolchain on every host and compile there from the uploaded source (slower, but needs
+  no prebuilt state-diff binaries on the driver).
 EOF
   return 1
 }
@@ -973,7 +1015,7 @@ function run_remote_steps() {
 
 # install_core_dependencies installs what an XDN host needs at RUNTIME and nothing
 # more: Docker, the Java 21 runtime, rsync (rsync statediff recorder + uploads), and
-# the FUSE runtime libraries that the prebuilt fuselog/fuserust binaries link against.
+# the runtime libraries used by the prebuilt FUSE and eBPF state-diff binaries.
 # No compilers, no Go/Rust/Ant: every binary is built on the driver and uploaded.
 # arg-1: machine ip address, arg-2: ssh-key location, arg-3: username for ssh
 function install_core_dependencies() {
@@ -988,8 +1030,11 @@ function install_core_dependencies() {
 
   CMD_DESC+=("update apt packages")
   CMD+=("sudo DEBIAN_FRONTEND=noninteractive apt-get update -q")
-  CMD_DESC+=("install runtime packages (java 21 runtime, rsync, fuse3, curl)")
-  CMD+=("sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q ca-certificates curl gnupg rsync fuse3 libfuse3-3 libzstd1 openjdk-21-jre-headless")
+  CMD_DESC+=("install runtime packages (java 21 runtime, rsync, FUSE, eBPF, curl)")
+  CMD+=('elf_runtime=libelf1; if apt-cache show libelf1t64 >/dev/null 2>&1; then elf_runtime=libelf1t64; fi; sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q ca-certificates curl gnupg rsync fuse3 libfuse3-3 libzstd1 "$elf_runtime" zlib1g openjdk-21-jre-headless')
+
+  CMD_DESC+=("verify kernel BTF for the eBPF state-diff recorder")
+  CMD+=("test -r /sys/kernel/btf/vmlinux")
 
   # install docker from docker's own repo (the Ubuntu one lags several majors)
   CMD_DESC+=("install docker - (0) preparation")
@@ -1048,6 +1093,26 @@ function install_fuse_toolchain() {
   run_remote_steps "$node" "$ssh_key" "$username"
 }
 
+# install_ebpf_toolchain (--with-ebpf) installs the compilers and development
+# libraries needed to build the eBPF state-diff binaries on the host itself.
+# upload_binaries then runs build_xdn_ebpf.sh instead of expecting prebuilt
+# binaries from the driver.
+# Arguments are machine ip address, ssh-key location, and username for ssh
+function install_ebpf_toolchain() {
+  local node=$1
+  local ssh_key=$2
+  local username=$3
+
+  echo "Installing eBPF build toolchain on machine $node ..."
+
+  CMD=()
+  CMD_DESC=()
+  CMD_DESC+=("install eBPF build dependencies (build-essential, clang, libelf-dev, zlib1g-dev)")
+  CMD+=("sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q build-essential clang pkg-config libelf-dev zlib1g-dev")
+
+  run_remote_steps "$node" "$ssh_key" "$username"
+}
+
 # install_baseline_dependencies (--with-baselines) installs what the eval baselines
 # and WAN-emulation scripts need on the hosts: Go (eval helpers), rqlite (geo
 # baseline), tcconfig (latency injection), and Node/npm/wrangler (Cloudflare
@@ -1090,18 +1155,20 @@ function install_baseline_dependencies() {
   run_remote_steps "$node" "$ssh_key" "$username"
 }
 
-# upload_binaries syncs the XDN tree (source, prebuilt jar, CLI and fuselog
+# upload_binaries syncs the XDN tree (source, prebuilt jar, CLI, FUSE and eBPF
 # binaries) to ~/xdn on the remote machine and installs the /usr/local/bin
 # symlinks. Incremental (rsync --delete) so re-running dist-init is cheap; bulky
 # eval outputs, papers, and build caches are never uploaded.
 # arg-1: machine ip address, arg-2: ssh-key location, arg-3: username for ssh,
-# arg-4: host architecture (amd64|arm64), arg-5: 1 to build fuselog on the host
+# arg-4 is the host architecture (amd64|arm64), arg-5 selects a host FUSE build
+# arg-6 selects an eBPF build on the host
 function upload_binaries() {
   local node=$1
   local ssh_key=$2
   local username=$3
   local arch=$4
   local build_fuse=${5:-0}
+  local build_ebpf=${6:-0}
   local xdn_src_dir=$XDN_SRC_PATH
   local err=0
 
@@ -1125,8 +1192,14 @@ function upload_binaries() {
     CMD_DESC+=("build fuselog/fuserust on the host (--with-fuse)")
     CMD+=('export PATH="$HOME/.cargo/bin:$PATH" && cd $HOME/xdn && ./bin/build_xdn_fuselog.sh')
   fi
+  if [ "$build_ebpf" -eq 1 ]; then
+    CMD_DESC+=("build the eBPF state-diff recorder on the host (--with-ebpf)")
+    CMD+=('cd "$HOME/xdn" && make -C experiments/eBPF clean && ./bin/build_xdn_ebpf.sh')
+  fi
   CMD_DESC+=("link fuselog/fuserust binaries and verify they execute")
   CMD+=('bash -c '"'"'for b in fuselog fuselog-apply fuserust fuserust-apply; do chmod +x $HOME/xdn/bin/$b && sudo ln -sfn $HOME/xdn/bin/$b /usr/local/bin/$b; $b --help >/dev/null 2>&1; rc=$?; if [ $rc -eq 126 ] || [ $rc -eq 127 ]; then echo "$b cannot execute on this host (exit $rc)"; exit 1; fi; done'"'"'')
+  CMD_DESC+=("link eBPF state-diff binaries and verify they execute")
+  CMD+=('bash -c '"'"'for b in statediff_vfs statediff_apply_vfs; do chmod +x "$HOME/xdn/bin/$b" || exit 1; sudo ln -sfn "$HOME/xdn/bin/$b" "/usr/local/bin/$b" || exit 1; "/usr/local/bin/$b" >/dev/null 2>&1; rc=$?; if [ $rc -ne 1 ]; then echo "$b returned unexpected no-argument exit code $rc"; exit 1; fi; done'"'"'')
   # fusenode (FUSENODE recorder, /usr/local/bin/fusenode) is optional: linked when
   # the driver built it (or --with-fuse built it on the host), never required.
   CMD_DESC+=("link fusenode if present")
@@ -1151,9 +1224,10 @@ function print_usage() {
   echo ""
   echo " Available commands are listed below."
   echo " To initialize all the machines (Docker, Java 21 runtime, rsync, swarm) and upload the"
-  echo " jar, xdn cli and fuselog binaries prebuilt on this driver (nothing is compiled remotely):"
+  echo " jar, xdn cli, FUSE and eBPF binaries prebuilt on this driver (nothing is compiled remotely):"
   echo "   xdnd dist-init -config=gigapaxos.properties -ssh-key=/ssh/key -username=user"
   echo "     --with-fuse       also install the FUSE build toolchain and compile fuselog on each host"
+  echo "     --with-ebpf       also install the eBPF build toolchain and compile it on each host"
   echo "     --with-baselines  also install eval baseline deps (Go, rqlite, tcconfig, Node/wrangler)"
   echo ""
   echo " To start all gigapaxos servers using gpServer:"
@@ -1521,7 +1595,7 @@ function do_init_driver() {
 
   sudo apt update
   sudo apt install -y openjdk-21-jdk apache2-utils python3-pip ant screen wget \
-    build-essential pkg-config libfuse3-dev libzstd-dev
+    build-essential pkg-config libfuse3-dev libzstd-dev clang libelf-dev zlib1g-dev
 
   # install golang from official release (apt golang-go is too old)
   local golang_tar_name="go1.22.4.linux-amd64.tar.gz"
@@ -1559,7 +1633,7 @@ function do_init_driver() {
   # without java while the script runs to completion), so assert the critical
   # tools before building anything.
   local missing=""
-  for tool in java ant docker go; do
+  for tool in java ant docker go clang; do
     command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
   done
   if [ -n "$missing" ]; then
@@ -1571,6 +1645,7 @@ function do_init_driver() {
   ant jar || { echo "[init-driver] FAILED: ant jar"; exit 1; }
   ./bin/build_xdn_cli.sh || { echo "[init-driver] FAILED: xdn cli build"; exit 1; }
   ./bin/build_xdn_fuselog.sh || echo "[init-driver] WARNING: fuselog build failed (eval-only dependency); continuing"
+  ./bin/build_xdn_ebpf.sh || echo "[init-driver] WARNING: eBPF recorder build failed (optional dependency); continuing"
   sudo rm -rf /usr/local/bin/xdn && sudo ln -s "$PWD/bin/xdn" "/usr/local/bin/xdn"
   mkdir -p eval/screen_logs
   sudo mkdir -p /mydata/latency-results && sudo chmod 777 /mydata/latency-results
