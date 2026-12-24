@@ -31,6 +31,8 @@ concurrency:
   group: fuselog-${{ github.ref }}
   cancel-in-progress: true
 
+# Runners are pinned to ubuntu-24.04, the same image as eBPF-tests.yml, so that
+# a change of ubuntu-latest cannot break these tests unnoticed.
 jobs:
   # ----------------------------------------------------------------------
   # L1: GoogleTest unit tests for compute_diff / merge_adjacent_chunks /
@@ -38,7 +40,7 @@ jobs:
   # ----------------------------------------------------------------------
   unit-tests:
     name: "🧪 L1 unit tests"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
@@ -57,7 +59,7 @@ jobs:
   # ----------------------------------------------------------------------
   differential:
     name: "🧪 L3 differential"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
@@ -90,7 +92,7 @@ jobs:
   # ----------------------------------------------------------------------
   concurrent-disjoint:
     name: "🧪 L4 concurrent (disjoint subtrees)"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
@@ -124,7 +126,7 @@ jobs:
   # ----------------------------------------------------------------------
   concurrent-overlap:
     name: "🧪 L4 concurrent (overlapping paths)"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
@@ -172,7 +174,7 @@ jobs:
   # ----------------------------------------------------------------------
   harvest-invariant:
     name: "🧪 L4c harvest socket invariant"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
@@ -208,7 +210,7 @@ jobs:
   # ----------------------------------------------------------------------
   db-sqlite:
     name: "🧪 L5 SQLite"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
@@ -242,7 +244,7 @@ jobs:
   # ----------------------------------------------------------------------
   db-docker:
     name: "🧪 L5 ${{ matrix.db }}"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -289,7 +291,7 @@ jobs:
   # ----------------------------------------------------------------------
   all-fuselog-tests:
     name: "✅ all fuselog tests pass"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs:
       - unit-tests
       - differential
