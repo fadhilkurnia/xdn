@@ -11,6 +11,13 @@
  */
 #define STATEDIFF_VFS_MAX_WRITE_CHUNKS 8
 
+/*
+ * Ring buffer size, and the part of it that write reservations may not use. That
+ * margin is for the events that do not reserve: create, rename, truncate, AIO.
+ */
+#define STATEDIFF_VFS_RING_SIZE (64 * 1024 * 1024)
+#define STATEDIFF_VFS_RING_MARGIN (1024 * 1024)
+
 // "VFS1" file signature.
 #define STATEDIFF_VFS_MAGIC 0x31534656U
 #define STATEDIFF_VFS_VERSION 1
@@ -25,6 +32,13 @@
 
 #define SD_VFS_EVENT_F_TRUNCATED 0x0001
 #define SD_VFS_ZERO_RANGE_F_KEEP_SIZE 0x0001
+
+/*
+ * Set on a TRUNCATE or ZERO_RANGE event sent before its fallocate has finished.
+ * The event fixes the record's place in the batch, and a later FALLOC_COMMIT or
+ * FALLOC_ABORT with the same cookie keeps or removes it. Never serialized.
+ */
+#define SD_VFS_EVENT_F_TENTATIVE 0x0002
 
 enum statediff_vfs_op {
 	SD_VFS_OP_INVALID = 0,
@@ -46,7 +60,28 @@ enum statediff_vfs_op {
 
 	// This operation is serialized as a logical zero-filled range.
 	SD_VFS_OP_ZERO_RANGE = 14,
+
+	// Internal as well. These settle a SD_VFS_EVENT_F_TENTATIVE event.
+	SD_VFS_OP_FALLOC_COMMIT = 15,
+	SD_VFS_OP_FALLOC_ABORT = 16,
 };
+
+/*
+ * Filesystems whose write, truncate, create, and fallocate events are sent while
+ * the inode lock is still held, so ring-buffer order is mutation order. Any other
+ * filesystem falls back to the return hooks, which run after the lock is gone.
+ */
+#define STATEDIFF_VFS_EXT4_MAGIC 0xEF53U
+#define STATEDIFF_VFS_F2FS_MAGIC 0xF2F52010U
+#define STATEDIFF_VFS_XFS_MAGIC 0x58465342U
+
+static inline __attribute__((always_inline)) int
+statediff_vfs_fs_is_ordered(unsigned int magic)
+{
+	return magic == STATEDIFF_VFS_EXT4_MAGIC ||
+	       magic == STATEDIFF_VFS_F2FS_MAGIC ||
+	       magic == STATEDIFF_VFS_XFS_MAGIC;
+}
 
 struct statediff_vfs_inode_key {
 	unsigned long long dev;

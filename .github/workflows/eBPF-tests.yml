@@ -33,10 +33,14 @@ concurrency:
 env:
   EBPF_DIR: experiments/eBPF
 
+# Runners are pinned to ubuntu-24.04. ubuntu-latest moved to a newer image whose
+# compiler rejects the pinned libbpf (strchr on a const string under C23), so
+# `make all` failed there. Move to a newer image only together with a newer
+# LIBBPF_BOOTSTRAP_COMMIT in experiments/eBPF/Makefile.
 jobs:
   build:
     name: "🏗️ build capturer"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
@@ -65,7 +69,7 @@ jobs:
 
   parser-selftest:
     name: "🧪 parser + harness self-test"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
@@ -74,7 +78,7 @@ jobs:
 
   differential:
     name: "🧪 L3 differential"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
@@ -109,7 +113,7 @@ jobs:
 
   concurrent-disjoint:
     name: "🧪 L4 concurrent (disjoint subtrees)"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
@@ -144,7 +148,7 @@ jobs:
 
   concurrent-overlap:
     name: "🧪 L4 concurrent (overlapping paths)"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
@@ -179,7 +183,7 @@ jobs:
 
   harvest-invariant:
     name: "🧪 L4c harvest socket invariant"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
@@ -212,7 +216,7 @@ jobs:
 
   db-sqlite:
     name: "🧪 L5 SQLite"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
@@ -245,7 +249,7 @@ jobs:
 
   all-ebpf-tests:
     name: "✅ all eBPF tests pass"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs:
       - build
       - parser-selftest

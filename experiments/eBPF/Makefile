@@ -104,7 +104,7 @@ $(VMLINUX): | $(VFS_OUTPUT) $(BPFTOOL)
 
 $(VFS_OUTPUT)/statediff_vfs.bpf.o: statediff_vfs.bpf.c include/statediff_vfs.h $(VMLINUX) $(LIBBPF_OBJ) | $(VFS_OUTPUT) $(BPFTOOL)
 	$(call msg,BPF,$@)
-	$(Q)$(CLANG) -g -O2 -target bpf -D__TARGET_ARCH_$(ARCH) \
+	$(Q)$(CLANG) -g -O2 -target bpf -mcpu=v3 -D__TARGET_ARCH_$(ARCH) \
 		     $(INCLUDES) $(CLANG_BPF_SYS_INCLUDES) \
 		     -c $< -o $(VFS_OUTPUT)/statediff_vfs.tmp.bpf.o
 	$(Q)$(BPFTOOL) gen object $@ $(VFS_OUTPUT)/statediff_vfs.tmp.bpf.o
