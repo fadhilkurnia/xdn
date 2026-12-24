@@ -7,3 +7,5 @@ consistency: linearizability
 deterministic: false
 environments:
   - ENABLE_WAL: "true"
+healthcheck:
+  path: /api/books

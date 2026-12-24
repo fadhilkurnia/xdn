@@ -1,0 +1,41 @@
+# CouchDB with ASYNCHRONOUS (master-master) replication behind the uniform
+# HTTP KV shim, as an XDN cluster-mode pod.
+#
+# NOT CouchDB's clustered mode: that shards a database and takes n/w/r
+# quorum writes, which is a quorum shape. Here each member is an independent
+# single node and continuous PULL replications from every peer form an
+# all-pairs mesh of changes feeds, so a write commits locally and propagates
+# afterwards.
+#
+# Expected shape: every frontend accepts writes, the writer's outbound edges
+# swell, and nothing waits on a peer (compare antidote, which does the same
+# over ZeroMQ pub/sub).
+#
+# peer_port is the HTTP port peers pull from — for CouchDB the replication
+# transport IS the client protocol, so the peer port and the service port are
+# the same 5984.
+#
+# Build first:  docker build -t xdn-couch-cluster:test services/couch-cluster/
+#               docker build -t xdn-couch-http:test services/couch-http/
+# Launch:       xdn cluster launch couchkv -f services/couch-http-cluster.yaml -n 5
+mode: cluster
+peer_port: 5984
+num_replicas: 5
+state: couch:/opt/couchdb/data/
+components:
+  - couch:
+      image: xdn-couch-cluster:test
+      stateful: true
+      expose: 5984
+      environments:
+        - COUCHDB_USER: admin
+        - COUCHDB_PASSWORD: xdnpass123
+        - XDN_COUCH_DB: bw
+  - frontend:
+      image: xdn-couch-http:test
+      port: 8080
+      entry: true
+      environments:
+        - COUCHDB_USER: admin
+        - COUCHDB_PASSWORD: xdnpass123
+        - XDN_COUCH_DB: bw

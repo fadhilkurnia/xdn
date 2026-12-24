@@ -1430,6 +1430,19 @@ public class XdnGigapaxosApp
         this.serviceInstances.computeIfAbsent(serviceName, k -> new ConcurrentHashMap<>());
     ServiceInstance previous = epochs.get(prevEpoch);
 
+    if (!topology.isHandoff() && previous != null && !previous.initializationSucceed) {
+      // This node joined in the previous epoch and that join may still be in flight (the
+      // reconfigurator declares an epoch ready on the survivors' majority, before a joiner has
+      // pulled its state). The join holds the init lock; wait for it, then adopt the member.
+      System.out.printf(
+          ">> %s:XdnGigapaxosApp waiting for the epoch %d join of %s before adopting it into"
+              + " epoch %d\n",
+          this.myNodeId, prevEpoch, serviceName, placementEpoch);
+      synchronized (this.serviceInitLocks.computeIfAbsent(serviceName, k -> new Object())) {
+        // the lock is released only once initContainerizedClusterService returned
+      }
+    }
+
     if (!topology.isHandoff() && previous != null && previous.initializationSucceed) {
       // Survivor: adopt the running member into the new epoch.
       ServiceInstance adopted =
@@ -1670,23 +1683,29 @@ public class XdnGigapaxosApp
    * same handle.
    */
   public String clusterHandoff(String serviceName, String toHttpAddress) {
-    // A retried/late handoff request (the joiner's epoch-start task retries; the reconfigurator
-    // may already have dropped our epoch and deleted the instance) must still get the archive.
-    String completed = this.completedHandoffs.get(serviceName);
-    if (completed != null && new File(completed).exists()) {
+    // Taken under the service's init lock: an archive already in progress (the first handoff
+    // request, or drop-epoch archiving a member whose successor was slow) holds it, and the
+    // drop path unlinks the instance before it archives, so a retried request that looked up
+    // the instance without the lock saw none and failed although the archive was seconds away.
+    synchronized (this.serviceInitLocks.computeIfAbsent(serviceName, k -> new Object())) {
+      // A retried/late handoff request (the joiner's epoch-start task retries; the reconfigurator
+      // may already have dropped our epoch and deleted the instance) must still get the archive.
+      String completed = this.completedHandoffs.get(serviceName);
+      if (completed != null && new File(completed).exists()) {
+        this.clusterForwardTargets.put(serviceName, toHttpAddress);
+        return this.largeCheckpointer.createCheckpointHandle(this.myNodeId, completed);
+      }
+      Integer epoch = this.servicePlacementEpoch.get(serviceName);
+      Map<Integer, ServiceInstance> epochs = this.serviceInstances.get(serviceName);
+      ServiceInstance instance = (epoch != null && epochs != null) ? epochs.get(epoch) : null;
+      if (instance == null || !instance.property.isClusterManaged()) {
+        throw new IllegalStateException(
+            this.myNodeId + " hosts no cluster member of " + serviceName + " to hand off");
+      }
       this.clusterForwardTargets.put(serviceName, toHttpAddress);
-      return this.largeCheckpointer.createCheckpointHandle(this.myNodeId, completed);
+      String tarPath = archiveClusterMember(serviceName, instance, epoch, toHttpAddress);
+      return this.largeCheckpointer.createCheckpointHandle(this.myNodeId, tarPath);
     }
-    Integer epoch = this.servicePlacementEpoch.get(serviceName);
-    Map<Integer, ServiceInstance> epochs = this.serviceInstances.get(serviceName);
-    ServiceInstance instance = (epoch != null && epochs != null) ? epochs.get(epoch) : null;
-    if (instance == null || !instance.property.isClusterManaged()) {
-      throw new IllegalStateException(
-          this.myNodeId + " hosts no cluster member of " + serviceName + " to hand off");
-    }
-    this.clusterForwardTargets.put(serviceName, toHttpAddress);
-    String tarPath = archiveClusterMember(serviceName, instance, epoch, toHttpAddress);
-    return this.largeCheckpointer.createCheckpointHandle(this.myNodeId, tarPath);
   }
 
   /**
@@ -1845,7 +1864,9 @@ public class XdnGigapaxosApp
 
   /** Last lines of a member's own log, for diagnosing slow shutdowns during a handoff. */
   private void dumpContainerLog(String container, String when) {
-    ShellOutput out = Shell.runCommandWithOutput("docker logs --since 45s " + container, true);
+    // bounded: --since alone replays every line of a chatty member (etcd logs each write)
+    ShellOutput out =
+        Shell.runCommandWithOutput("docker logs --since 45s --tail 80 " + container, true);
     String text =
         out == null
             ? "(no output)"
@@ -3525,6 +3546,27 @@ public class XdnGigapaxosApp
     long grace = Config.getGlobalLong(ReconfigurationConfig.RC.XDN_CLUSTER_JOINER_GRACE_MS);
     return instance.clusterServingSinceMs == 0
         || System.currentTimeMillis() - instance.clusterServingSinceMs >= grace;
+  }
+
+  /**
+   * Milliseconds this node's member of a cluster service has been serving locally (its container
+   * started and the entry port answered), or -1 when it is not serving: no instance, a joiner still
+   * mid-handoff, or a departed member whose clients are forwarded elsewhere. The reconfigurator
+   * reads this through replica-info before it moves the next member.
+   */
+  public long getClusterServingForMs(String serviceName) {
+    if (this.clusterForwardTargets.containsKey(serviceName)) return -1;
+    Integer epoch = this.servicePlacementEpoch.get(serviceName);
+    Map<Integer, ServiceInstance> epochs = this.serviceInstances.get(serviceName);
+    ServiceInstance instance = (epoch != null && epochs != null) ? epochs.get(epoch) : null;
+    if (instance == null
+        || !instance.property.isClusterManaged()
+        || !Boolean.TRUE.equals(instance.initializationSucceed)) {
+      return -1;
+    }
+    return instance.clusterServingSinceMs == 0
+        ? Long.MAX_VALUE / 2
+        : Math.max(0, System.currentTimeMillis() - instance.clusterServingSinceMs);
   }
 
   /** True when this node hosts {@code serviceName} as a cluster-mode service (any state). */

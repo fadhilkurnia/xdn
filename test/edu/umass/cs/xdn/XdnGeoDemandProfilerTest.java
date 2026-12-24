@@ -92,6 +92,48 @@ public class XdnGeoDemandProfilerTest {
   }
 
   @Test
+  public void testPeriodicForecastPricesTheDemandOfOnePeriodAgo() throws Exception {
+    // XDN_DEMAND_PERIOD_MS: until one period has been observed, placement prices all demand so
+    // far; after that it prices what the NEXT window brought one period ago, not the last window.
+    XdnGeoDemandProfiler.setWindowMillisForTesting(2_000L);
+    XdnGeoDemandProfiler.setPeriodMillisForTesting(10_000L);
+    try {
+      long t0 = 1_000_000_000L;
+      XdnGeoDemandProfiler store = new XdnGeoDemandProfiler(SERVICE_NAME);
+      store.combineAtForTesting(reportOf(34.05, -118.24, 5), t0 + 1_000); // Los Angeles, 5 reqs
+      store.combineAtForTesting(reportOf(40.71, -74.01, 3), t0 + 5_000); // New York, 3 reqs
+
+      long[] early = store.demandViewForTesting(t0 + 10_500); // first report is 9.5 s old
+      assertEquals(8L, early[0] + early[1], "before one period: all demand so far");
+      assertEquals(2L, early[2]);
+
+      long[] quiet = store.demandViewForTesting(t0 + 11_500); // window (t0+1.5 s, t0+3.5 s]
+      assertEquals(0L, quiet[0] + quiet[1], "nothing arrived in that window one period ago");
+
+      long[] ny = store.demandViewForTesting(t0 + 14_000); // window (t0+4 s, t0+6 s]
+      assertEquals(3L, ny[0] + ny[1], "only New York's demand falls in the forecast window");
+      assertEquals(1L, ny[2]);
+
+      // A report that arrives now does not enter the forecast for now.
+      store.combineAtForTesting(reportOf(34.05, -118.24, 7), t0 + 14_100);
+      long[] same = store.demandViewForTesting(t0 + 15_200); // window (t0+5.2 s, t0+7.2 s]
+      assertEquals(0L, same[0] + same[1]);
+    } finally {
+      XdnGeoDemandProfiler.setWindowMillisForTesting(null);
+      XdnGeoDemandProfiler.setPeriodMillisForTesting(null);
+    }
+  }
+
+  private XdnGeoDemandProfiler reportOf(double lat, double lon, int n) throws Exception {
+    XdnGeoDemandProfiler src = new XdnGeoDemandProfiler(SERVICE_NAME);
+    for (int i = 0; i < n; i++) {
+      src.shouldReportDemandStats(makeRequest(lat, lon), null, null);
+    }
+    awaitWorkerDrain(src, n);
+    return new XdnGeoDemandProfiler(src.getDemandStats());
+  }
+
+  @Test
   public void testReportDrainsInFlightSamples() throws Exception {
     // Reproduces write-demand under-sampling: sampling is async (a worker drains the queue into the
     // grid), but a report snapshots only the grid AND on the AR replaces the whole profile,

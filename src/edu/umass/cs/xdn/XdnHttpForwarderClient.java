@@ -4,10 +4,8 @@ import io.netty.bootstrap.Bootstrap;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.*;
-import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.pool.ChannelPoolHandler;
 import io.netty.channel.pool.FixedChannelPool;
-import io.netty.channel.socket.nio.NioSocketChannel;
 import io.netty.handler.codec.http.*;
 import io.netty.util.ReferenceCountUtil;
 import io.netty.util.concurrent.Future;
@@ -74,7 +72,7 @@ public final class XdnHttpForwarderClient implements Closeable {
 
   /** Creates a client backed by its own event loop group. */
   public XdnHttpForwarderClient() {
-    this(new NioEventLoopGroup(0), true);
+    this(XdnNettyTransport.newEventLoopGroup(0), true);
   }
 
   private XdnHttpForwarderClient(EventLoopGroup group, boolean manageGroup) {
@@ -492,11 +490,12 @@ public final class XdnHttpForwarderClient implements Closeable {
     Bootstrap bootstrap =
         new Bootstrap()
             .group(eventLoopGroup)
-            .channel(NioSocketChannel.class)
+            .channel(XdnNettyTransport.socketChannelClass())
             .option(ChannelOption.TCP_NODELAY, true)
             .option(ChannelOption.SO_KEEPALIVE, true)
             .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 5_000)
             .remoteAddress(new InetSocketAddress(origin.host(), origin.port()));
+    XdnNettyTransport.applyBusyPoll(bootstrap);
 
     FixedChannelPool pool = new FixedChannelPool(bootstrap, new PoolHandler(), getMaxPoolSize());
 

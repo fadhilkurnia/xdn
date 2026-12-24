@@ -1,0 +1,17 @@
+# ATTEMPT 3 (see README.md). Attempt 2 reached OTP 18 but the tree's VENDORED
+# ./rebar (a prebuilt rebar2 escript) crashes:
+#   ERROR: 'get-deps' failed while processing /src:
+#          {'EXIT',{badarg,[{rebar_deps,source_engine_avail,1, ...
+# i.e. the shipped escript's beams predate this OTP. Fix attempt: bootstrap
+# rebar2 FROM SOURCE under OTP 18 and drive the Makefile with REBAR= that.
+FROM erlang:18
+WORKDIR /build
+RUN git clone --depth 1 https://github.com/rebar/rebar /build/rebar \
+ && cd /build/rebar && ./bootstrap 2>&1 | tail -20 \
+ && cp /build/rebar/rebar /usr/local/bin/rebar && rebar --version
+WORKDIR /src
+RUN git clone --depth 1 https://github.com/hibari/hibari .
+RUN (make REBAR=/usr/local/bin/rebar deps || /usr/local/bin/rebar get-deps) 2>&1 | tail -40
+RUN make REBAR=/usr/local/bin/rebar 2>&1 | tail -60
+RUN make REBAR=/usr/local/bin/rebar rel 2>&1 | tail -60
+RUN ls -la rel/hibari/bin 2>/dev/null || echo "NO RELEASE BUILT"

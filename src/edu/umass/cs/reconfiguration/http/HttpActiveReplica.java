@@ -10,15 +10,14 @@ import edu.umass.cs.utils.Config;
 import edu.umass.cs.xdn.XdnGigapaxosApp;
 import edu.umass.cs.xdn.XdnHttpForwarderClient;
 import edu.umass.cs.xdn.XdnHttpRequestBatcher;
+import edu.umass.cs.xdn.XdnNettyTransport;
 import edu.umass.cs.xdn.request.XdnGetReplicaInfoRequest;
 import edu.umass.cs.xdn.request.XdnHttpRequest;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.*;
-import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.SocketChannel;
-import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.handler.codec.http.*;
 import io.netty.handler.codec.http.cookie.Cookie;
 import io.netty.handler.codec.http.cookie.ServerCookieDecoder;
@@ -227,10 +226,10 @@ public class HttpActiveReplica {
         // worker group (i.e., `workerGroup`).
         int bossThreads = Config.getGlobalInt(ReconfigurationConfig.RC.HTTP_AR_BOSS_THREADS);
         int workerThreads = Config.getGlobalInt(ReconfigurationConfig.RC.HTTP_AR_WORKER_THREADS);
-        this.bossGroup = bossThreads > 0
-                ? new NioEventLoopGroup(bossThreads) : new NioEventLoopGroup();
-        this.workerGroup = workerThreads > 0
-                ? new NioEventLoopGroup(workerThreads) : new NioEventLoopGroup();
+        // Transport (NIO or native epoll with optional SO_BUSY_POLL) is chosen by
+        // HTTP_AR_EPOLL / HTTP_AR_BUSY_POLL_US, see XdnNettyTransport.
+        this.bossGroup = XdnNettyTransport.newEventLoopGroup(bossThreads);
+        this.workerGroup = XdnNettyTransport.newEventLoopGroup(workerThreads);
         EventLoopGroup bossGroup = this.bossGroup;
         EventLoopGroup workerGroup = this.workerGroup;
 
@@ -262,7 +261,7 @@ public class HttpActiveReplica {
         try {
             ServerBootstrap b = new ServerBootstrap();
             b.group(bossGroup, workerGroup)
-                    .channel(NioServerSocketChannel.class)
+                    .channel(XdnNettyTransport.serverChannelClass())
                     .childOption(ChannelOption.SO_KEEPALIVE, true)
                     .childOption(ChannelOption.AUTO_READ, true)
                     .childOption(ChannelOption.TCP_NODELAY, true)
@@ -270,6 +269,7 @@ public class HttpActiveReplica {
                             new HttpActiveReplicaInitializer(
                                     nodeId, arf, readPool, writePool, requestBatcher, sslCtx)
                     );
+            XdnNettyTransport.applyBusyPoll(b);
 
             if (sockAddr == null) {
                 String addr = DEFAULT_HTTP_ADDR;
@@ -348,7 +348,7 @@ public class HttpActiveReplica {
             throws InterruptedException {
         ServerBootstrap rb = new ServerBootstrap();
         rb.group(bossGroup, workerGroup)
-                .channel(NioServerSocketChannel.class)
+                .channel(XdnNettyTransport.serverChannelClass())
                 .childHandler(new ChannelInitializer<SocketChannel>() {
                     @Override
                     protected void initChannel(SocketChannel ch) {

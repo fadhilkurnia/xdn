@@ -40,6 +40,24 @@ import java.util.logging.Logger;
  * enable the experiment feature for docker. - We tested the CRIU-based checkpoint in r6615 and
  * xl170 machines in Cloudlab, we found error due to CRIU and CPU mismatch in c6620 machines with
  * "Can't set FPU registers" error.
+ *
+ * <p>Modes ({@code -Dcriu.mode}):
+ *
+ * <ul>
+ *   <li>{@code batch} (default, the original baseline): batches of up to {@code criu.batch.size}
+ *       requests (flush {@code criu.batch.flush.ms}); after each batch an incremental {@code criu
+ *       pre-dump} into /dev/shm and, with {@code criu.incremental.sync}, an rsync over a fresh ssh
+ *       connection to a majority; with {@code criu.output.commit} the responses wait for both.
+ *   <li>{@code nilicon}: NiLiCon/Remus-style epochs ({@code criu.epoch.ms}, default 30) with output
+ *       commit, pages streamed to long-lived-per-checkpoint CRIU page-servers on the backups and
+ *       metadata over a persistent TCP link to {@link CriuNiliconBackup}; see {@link
+ *       CriuNiliconEngine}. Needs {@link CriuNiliconBackup} running on every backup and the proxy
+ *       running as root.
+ * </ul>
+ *
+ * <p>In both modes only the memory of {@code criu.checkpoint.container} is checkpointed; files the
+ * container writes to disk (e.g. the MySQL datadir for WordPress) are not replicated, which favors
+ * this baseline.
  */
 public class BaselineCriuReplica implements AutoCloseable {
 
@@ -54,6 +72,16 @@ public class BaselineCriuReplica implements AutoCloseable {
       Boolean.parseBoolean(System.getProperty("criu.checkpoint.sync", "true"));
   private static final boolean IS_INCREMENTAL_CHECKPOINT =
       Boolean.parseBoolean(System.getProperty("criu.incremental", "true"));
+  // If true, responses are held until the batch's checkpoint is taken (and synced), so no client
+  // observes output that a failover could lose. Off by default to keep earlier runs comparable.
+  private static final boolean IS_OUTPUT_COMMIT =
+      Boolean.parseBoolean(System.getProperty("criu.output.commit", "false"));
+  // If true, each incremental pre-dump is also rsynced to a majority of replicas.
+  private static final boolean IS_INCREMENTAL_SYNC =
+      Boolean.parseBoolean(System.getProperty("criu.incremental.sync", "false"));
+  private static final String MODE =
+      System.getProperty("criu.mode", "batch").trim().toLowerCase(java.util.Locale.ROOT);
+  private static final boolean IS_NILICON = MODE.equals("nilicon");
   private static final String CRIU_IMAGES_DIR = "/dev/shm/criu-inc";
   // If set, CRIU checkpoints this container instead of the forwarding container.
   // Useful for multi-container services like WordPress where the HTTP frontend
@@ -86,6 +114,7 @@ public class BaselineCriuReplica implements AutoCloseable {
   private EventLoopGroup bossGroup;
   private EventLoopGroup workerGroup;
   private Channel serverChannel;
+  private CriuNiliconEngine nilicon; // non-null in criu.mode=nilicon
 
   // Incremental CRIU state
   private volatile String prevImagesDir;
@@ -253,6 +282,17 @@ public class BaselineCriuReplica implements AutoCloseable {
                   }
                 });
 
+    if (IS_NILICON) {
+      // start the engine (backup links, initial full pre-dump) before accepting requests
+      nilicon = new CriuNiliconEngine(this::forward, checkpointContainer, replicaAddresses);
+      try {
+        nilicon.start();
+      } catch (Exception e) {
+        throw new IllegalStateException("cannot start NiLiCon mode", e);
+      }
+    } else if (!MODE.equals("batch")) {
+      throw new IllegalArgumentException("unknown criu.mode=" + MODE + " (batch|nilicon)");
+    }
     serverChannel = bootstrap.bind(listenPort).sync().channel();
     LOG.info(
         () ->
@@ -267,8 +307,18 @@ public class BaselineCriuReplica implements AutoCloseable {
                 + " checkpointContainer="
                 + checkpointContainer
                 + " incremental="
-                + IS_INCREMENTAL_CHECKPOINT);
+                + IS_INCREMENTAL_CHECKPOINT
+                + " outputCommit="
+                + IS_OUTPUT_COMMIT
+                + " incrementalSync="
+                + IS_INCREMENTAL_SYNC
+                + " mode="
+                + MODE
+                + (IS_NILICON ? " epochMs=" + CriuNiliconEngine.EPOCH_MS : ""));
 
+    if (IS_NILICON) {
+      return;
+    }
     initIncrementalCheckpoint();
     batchExecutor.submit(this::drainQueue);
   }
@@ -307,43 +357,62 @@ public class BaselineCriuReplica implements AutoCloseable {
     queue.clear();
   }
 
-  /** Forwards batch synchronously then checkpoints the container. */
+  /**
+   * Forwards batch synchronously then checkpoints the container. With {@code criu.output.commit},
+   * the responses are released only after the checkpoint (and its sync) completes.
+   */
   private synchronized void forwardBatch(List<PendingRequest> batch) {
-    List<CompletableFuture<Void>> futures = new ArrayList<>(batch.size());
+    List<CompletableFuture<Runnable>> futures = new ArrayList<>(batch.size());
     for (PendingRequest pending : batch) {
       futures.add(
-          CompletableFuture.runAsync(
+          CompletableFuture.supplyAsync(
               () -> {
+                Runnable reply;
                 try {
                   FullHttpResponse response = forward(pending.request);
                   HttpUtil.setKeepAlive(response, pending.keepAlive);
-                  ChannelFuture writeFuture = pending.ctx.writeAndFlush(response);
-                  if (!pending.keepAlive) {
-                    writeFuture.addListener(ChannelFutureListener.CLOSE);
-                  }
+                  reply =
+                      () -> {
+                        ChannelFuture writeFuture = pending.ctx.writeAndFlush(response);
+                        if (!pending.keepAlive) {
+                          writeFuture.addListener(ChannelFutureListener.CLOSE);
+                        }
+                      };
                 } catch (Exception e) {
                   LOG.log(Level.WARNING, "Forwarding failed, sending 502 to client", e);
-                  sendError(
-                      pending.ctx,
-                      HttpResponseStatus.BAD_GATEWAY,
-                      "Forwarding failed: " + e.getMessage(),
-                      pending.keepAlive);
+                  reply =
+                      () ->
+                          sendError(
+                              pending.ctx,
+                              HttpResponseStatus.BAD_GATEWAY,
+                              "Forwarding failed: " + e.getMessage(),
+                              pending.keepAlive);
                 } finally {
                   ReferenceCountUtil.release(pending.request);
                 }
+                if (!IS_OUTPUT_COMMIT) {
+                  reply.run();
+                  return null;
+                }
+                return reply;
               },
               forwardExecutor));
     }
 
-    for (CompletableFuture<Void> future : futures) {
+    List<Runnable> heldReplies = new ArrayList<>(batch.size());
+    for (CompletableFuture<Runnable> future : futures) {
       try {
-        future.join();
+        Runnable reply = future.join();
+        if (reply != null) {
+          heldReplies.add(reply);
+        }
       } catch (CompletionException e) {
         // Exceptions are handled within the forwarding task.
       }
     }
 
     checkpointContainer();
+    heldReplies.forEach(Runnable::run);
   }
 
   /**
@@ -452,7 +521,7 @@ public class BaselineCriuReplica implements AutoCloseable {
     }
 
     if (IS_SYNC_CHECKPOINT && checkpointCreated) {
-      syncCheckpoint(checkpointName);
+      syncCheckpoint("/dev/shm/chk", checkpointName);
     }
   }
 
@@ -576,6 +645,9 @@ public class BaselineCriuReplica implements AutoCloseable {
             });
       }
 
+      if (IS_SYNC_CHECKPOINT && IS_INCREMENTAL_SYNC) {
+        syncCheckpoint(CRIU_IMAGES_DIR, "inc_" + criuSnapIdx);
+      }
       LOG.fine("CRIU incremental checkpoint " + criuSnapIdx + " complete: " + curDir);
     } catch (Exception e) {
       LOG.log(Level.WARNING, "Failed incremental CRIU checkpoint", e);
@@ -583,7 +655,8 @@ public class BaselineCriuReplica implements AutoCloseable {
     }
   }
 
-  private void syncCheckpoint(String checkpointName) {
+  /** Rsyncs {@code checkpointRootDir/checkpointName} to replicas, waiting for a majority. */
+  private void syncCheckpoint(String checkpointRootDir, String checkpointName) {
     if (replicaAddresses.isEmpty()) {
       return;
     }
@@ -594,7 +667,6 @@ public class BaselineCriuReplica implements AutoCloseable {
       return;
     }
 
-    String checkpointRootDir = "/dev/shm/chk";
     ExecutorCompletionService<Boolean> completionService =
         new ExecutorCompletionService<>(syncExecutor);
     int submitted = 0;
@@ -743,6 +815,9 @@ public class BaselineCriuReplica implements AutoCloseable {
       return;
     }
 
+    if (nilicon != null) {
+      nilicon.close();
+    }
     if (serverChannel != null) {
       serverChannel.close().addListener(f -> LOG.fine("Server channel closed"));
     }
@@ -775,7 +850,18 @@ public class BaselineCriuReplica implements AutoCloseable {
 
     @Override
     protected void channelRead0(ChannelHandlerContext ctx, FullHttpRequest msg) {
+      CriuNiliconEngine engine = nilicon;
+      if (engine != null && msg.uri().startsWith("/_criu/")) {
+        // instrumentation endpoints (not forwarded): /_criu/phase?name=X, /_criu/summary
+        CriuNiliconEngine.sendText(
+            ctx, HttpResponseStatus.OK, engine.control(msg.uri()), HttpUtil.isKeepAlive(msg));
+        return;
+      }
       FullHttpRequest retained = msg.retainedDuplicate();
+      if (engine != null) {
+        engine.submit(ctx, retained);
+        return;
+      }
       boolean accepted = queue.offer(new PendingRequest(ctx, retained));
       if (!accepted) {
         ReferenceCountUtil.release(retained);

@@ -792,6 +792,7 @@ public class ServiceProperty {
         }
         putReplicaFields(jsonObject);
         putClusterFields(jsonObject);
+        putRequestMatchers(jsonObject);
       } catch (JSONException e) {
         throw new RuntimeException(e);
       }
@@ -813,6 +814,7 @@ public class ServiceProperty {
       servicePropertyJsonObject.put("components", componentArray);
       putReplicaFields(servicePropertyJsonObject);
       putClusterFields(servicePropertyJsonObject);
+      putRequestMatchers(servicePropertyJsonObject);
     } catch (JSONException e) {
       throw new RuntimeException(e);
     }
@@ -835,6 +837,27 @@ public class ServiceProperty {
   /**
    * Serializes cluster-only fields so a cluster service survives the reconfiguration round-trip.
    */
+  /**
+   * The declared request matchers, as the launch spec's {@code requests} array, so a property
+   * serialized for a later epoch (the final state of a move) still classifies requests the way the
+   * provider declared. Without them etcd's POSTed range reads turned into writes after the first
+   * move (2026-11-09).
+   */
+  private void putRequestMatchers(JSONObject target) throws JSONException {
+    if (this.requestMatchers == null || this.requestMatchers.isEmpty()) {
+      return;
+    }
+    JSONArray arr = new JSONArray();
+    for (RequestMatcher m : this.requestMatchers) {
+      JSONObject o = new JSONObject();
+      o.put("path_prefix", m.getPathPrefix());
+      o.put("methods", String.join(",", m.getHttpMethods()));
+      o.put("behavior", m.getBehavior().toString().toLowerCase());
+      arr.put(o);
+    }
+    target.put("requests", arr);
+  }
+
   private void putClusterFields(JSONObject target) throws JSONException {
     if (this.deploymentMode != DeploymentMode.CLUSTER) {
       return;

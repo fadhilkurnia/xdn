@@ -247,6 +247,292 @@ def _xmlrpc_editpost_payload(post_id, password=ADMIN_PASSWORD):
     )
 
 
+# ── WordPress write-request selector (wp.editPost vs wp.uploadFile) ──────────
+#
+# WP_REQUEST picks the XML-RPC call every WordPress payloads file is built from:
+#   editpost (default): wp.editPost on one seeded post per line (unchanged).
+#   upload            : wp.uploadFile of a tiny square JPEG (WP_UPLOAD_PX px,
+#                       default 32), one unique file name per request,
+#                       overwrite=false.
+# Set it from a runner's --wp-request/--upload-px/--upload-count flags
+# (add_wp_request_args + apply_wp_request_args) or from the environment
+# (XDN_WP_REQUEST, XDN_WP_UPLOAD_PX, XDN_WP_UPLOAD_COUNT) before seeding.
+#
+# What one upload does inside WordPress 6.5 (wp_xmlrpc_server::mw_newMediaObject
+# -> wp_upload_bits -> wp_insert_attachment -> wp_generate_attachment_metadata ->
+# wp_create_image_subsizes / _wp_make_subsizes): it writes the original file,
+# INSERTs the attachment row (wp_posts) plus _wp_attached_file and
+# _wp_attachment_metadata (wp_postmeta), then, for every registered sub-size
+# SMALLER than the source, writes one resized file and UPDATEs
+# _wp_attachment_metadata (one autocommit each). image_resize_dimensions()
+# returns false when a sub-size is not smaller than the source, so that size is
+# skipped silently. The default sub-sizes (twentytwentyfour adds none) are
+# thumbnail 150x150 (crop), medium 300, medium_large 768 (width), large 1024,
+# 1536x1536 and 2048x2048; a source > 2560 px also gets a "-scaled" copy. So a
+# square N px upload produces 1 + k files and 3 + k MySQL commits, where k is
+# the number of {150, 300, 768, 1024, 1536, 2048} strictly below N:
+#   N = 32 (default) -> k = 0: 1 file, 3 commits (metadata still computed:
+#                       width/height/filesize/image_meta, empty "sizes")
+#   1600x1200 (papers/diffuse-paper/data/sec2/wordpress-trace/run_trace.sh)
+#                    -> k = 5: 6 files, 8 commits (measured: upload_files.txt,
+#                       wp_request_summary.csv)
+# The generated JPEG is not a photo (flat colour), so each file is ~0.6 KB at
+# 32 px and GD/Imagick resizes are cheap; use --upload-px to add sub-sizes.
+
+# loginedit: each iteration = 2 requests from the same load client, alternating
+#   (1) POST /wp-login.php, form body log=u<K>&pwd=WP_LOGIN_USER_PASSWORD&
+#       wp-submit=Log+In&testcookie=1 as subscriber u<K> (K rotates over the
+#       WP_LOGIN_USER_COUNT users seeded by seed_wordpress_users), and
+#   (2) the same single-line XML-RPC wp.editPost as editpost, on seeded post K.
+#   Every request carries Content-Type: application/x-www-form-urlencoded and
+#   Cookie: wordpress_test_cookie=WP%20Cookie%20check (+ the XDN header).
+#   wp-login.php (6.5) rejects a login with testcookie=1 but no
+#   wordpress_test_cookie (WP_Error 'test_cookie'); a successful login answers
+#   302 (redirect to wp-admin/profile.php for a subscriber: wp_redirect + exit)
+#   after wp_set_auth_cookie -> WP_Session_Tokens::create -> one usermeta write
+#   (session_tokens), a failed one answers 200 with the login form. So the load
+#   client runs with XDN_NO_REDIRECT=1 (3xx = success, the redirect is not
+#   followed) and XDN_PER_URL_STATS=1 (per-path stats + status counts, so a
+#   200 on /wp-login.php = a failed login is visible). xmlrpc.php reads the raw
+#   body from php://input (not $_POST), which PHP fills for any content type
+#   except multipart/form-data, so the form content type does not change the
+#   wp.editPost call (PHP additionally parses the XML body into a meaningless
+#   $_POST entry that xmlrpc.php ignores).
+WP_REQUEST_KINDS = ("editpost", "upload", "loginedit")
+WP_REQUEST = os.environ.get("XDN_WP_REQUEST", "editpost")
+WP_UPLOAD_PX = int(os.environ.get("XDN_WP_UPLOAD_PX", "32"))
+# 0 = derive from the runner's rate/warmup/duration (see apply_wp_request_args)
+WP_UPLOAD_COUNT = int(os.environ.get("XDN_WP_UPLOAD_COUNT", "0"))
+WP_UPLOAD_DEFAULT_COUNT = 1000
+
+# get_latency_at_rate.go replaces this token in every request body with a
+# per-process run tag + request sequence number ("s" for its sanity request),
+# so file names stay unique even though warmup and measurement are separate
+# go runs over the same payloads file (each restarts at line 0).
+XDN_UNIQ_TOKEN = "__XDN_UNIQ__"
+
+# loginedit users (subscribers u0..u<N-1>, one shared password)
+WP_LOGIN_USER_COUNT = 200
+WP_LOGIN_USER_PASSWORD = "UserPass123!"
+WP_LOGIN_PATH = "/wp-login.php"
+WP_XMLRPC_PATH = "/xmlrpc.php"
+WP_URLS_FILENAME = "wordpress_urls.txt"   # written next to the payloads file
+WP_FORM_CONTENT_TYPE = "application/x-www-form-urlencoded"
+WP_TEST_COOKIE = "wordpress_test_cookie=WP%20Cookie%20check"
+
+# 32x32 flat-colour baseline JPEG (646 bytes, Pillow 11 quality=90), used when
+# Pillow is not installed and WP_UPLOAD_PX == 32.
+_TINY_JPEG_32_B64 = (
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsK"
+    "CwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQU"
+    "FBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAAgACADASIA"
+    "AhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQA"
+    "AAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3"
+    "ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWm"
+    "p6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEA"
+    "AwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSEx"
+    "BhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElK"
+    "U1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3"
+    "uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD53ooo"
+    "r99PzcKKKKACiiigAooooA//2Q=="
+)
+
+
+def tiny_jpeg_b64(px=None):
+    """Base64 of a px x px flat-colour JPEG (default WP_UPLOAD_PX).
+
+    Generated with Pillow when available; otherwise the embedded 32x32 JPEG is
+    returned (with a warning if a different size was asked for)."""
+    px = WP_UPLOAD_PX if px is None else int(px)
+    try:
+        import io
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGB", (px, px), (40, 80, 160)).save(buf, "JPEG", quality=90)
+        return base64.b64encode(buf.getvalue()).decode()
+    except ImportError:
+        if px != 32:
+            print(f"   WARNING: Pillow not installed; using the embedded 32x32 JPEG "
+                  f"instead of {px}x{px}")
+        return _TINY_JPEG_32_B64
+
+
+def _xmlrpc_uploadfile_payload(name, bits_b64, password=ADMIN_PASSWORD,
+                               mime="image/jpeg"):
+    """Generate a single-line XML-RPC wp.uploadFile payload (overwrite=false).
+
+    Same call shape as run_trace.sh's upload_req (name, type, bits) plus an
+    explicit overwrite=false."""
+    return (
+        '<?xml version="1.0"?>'
+        "<methodCall>"
+        "<methodName>wp.uploadFile</methodName>"
+        "<params>"
+        "<param><value><int>1</int></value></param>"
+        f"<param><value><string>{ADMIN_USER}</string></value></param>"
+        f"<param><value><string>{password}</string></value></param>"
+        "<param><value><struct>"
+        f"<member><name>name</name><value><string>{name}</string></value></member>"
+        f"<member><name>type</name><value><string>{mime}</string></value></member>"
+        f"<member><name>bits</name><value><base64>{bits_b64}</base64></value></member>"
+        "<member><name>overwrite</name><value><boolean>0</boolean></value></member>"
+        "</struct></value></param>"
+        "</params>"
+        "</methodCall>"
+    )
+
+
+def wp_upload_count_for(rate, duration_sec, warmup_sec, warmup_rate=None):
+    """Payload lines for one warmup + measurement: rate*(warmup+duration)*1.2."""
+    wr = rate if warmup_rate is None else warmup_rate
+    return max(10, int((rate * duration_sec + wr * warmup_sec) * 1.2 + 0.999))
+
+
+def add_wp_request_args(parser):
+    """Add --wp-request / --upload-px / --upload-count to a runner's argparse."""
+    parser.add_argument(
+        "--wp-request", choices=WP_REQUEST_KINDS, default=WP_REQUEST,
+        help="WordPress write request: editpost = XML-RPC wp.editPost on the seeded "
+             "posts, upload = XML-RPC wp.uploadFile of a tiny JPEG, loginedit = "
+             "alternating POST /wp-login.php (seeded subscriber u<K>) and wp.editPost "
+             f"(default {WP_REQUEST}; env XDN_WP_REQUEST)")
+    parser.add_argument(
+        "--upload-px", type=int, default=WP_UPLOAD_PX,
+        help=f"side of the square JPEG for --wp-request upload (default {WP_UPLOAD_PX}; "
+             "sub-sizes only appear above 150/300/768/1024/1536/2048 px)")
+    parser.add_argument(
+        "--upload-count", type=int, default=WP_UPLOAD_COUNT,
+        help="upload payload lines (default: rate*(warmup+duration)*1.2)")
+
+
+def apply_wp_request_args(args, default_count=None):
+    """Set the module-level WordPress request config from parsed runner args."""
+    configure_wp_request(args.wp_request, args.upload_px,
+                         args.upload_count or default_count)
+
+
+def configure_wp_request(kind="editpost", upload_px=32, upload_count=None):
+    global WP_REQUEST, WP_UPLOAD_PX, WP_UPLOAD_COUNT
+    if kind not in WP_REQUEST_KINDS:
+        raise ValueError(f"unknown WordPress request {kind!r}; valid: {WP_REQUEST_KINDS}")
+    WP_REQUEST, WP_UPLOAD_PX = kind, int(upload_px)
+    WP_UPLOAD_COUNT = int(upload_count or 0)
+    if kind == "upload":
+        print(f"   [wordpress] write request = wp.uploadFile {WP_UPLOAD_PX}x{WP_UPLOAD_PX} "
+              f"JPEG, {WP_UPLOAD_COUNT or WP_UPLOAD_DEFAULT_COUNT} payload lines")
+    elif kind == "loginedit":
+        print(f"   [wordpress] write request = alternating POST {WP_LOGIN_PATH} "
+              f"(u0..u{WP_LOGIN_USER_COUNT - 1}) + wp.editPost")
+
+
+def _wp_login_form_payload(k, password=WP_LOGIN_USER_PASSWORD):
+    """Form body of POST /wp-login.php as seeded user u<k>."""
+    from urllib.parse import quote_plus
+    return (f"log=u{k}&pwd={quote_plus(password)}"
+            "&wp-submit=Log+In&testcookie=1")
+
+
+def wp_urls_path(payloads_path):
+    """The loginedit urls file written next to a WordPress payloads file."""
+    return os.path.join(os.path.dirname(os.path.abspath(str(payloads_path))),
+                        WP_URLS_FILENAME)
+
+
+def seed_wordpress_users(host, port, service=None, count=WP_LOGIN_USER_COUNT,
+                         password=WP_LOGIN_USER_PASSWORD, request=None):
+    """Create subscribers u0..u<count-1> via the REST API (POST /wp/v2/users).
+
+    No-op (returns 0) unless request (default WP_REQUEST) is loginedit. Uses the
+    same Basic auth as the post seeding (_wp_rest_auth_header: admin + the app
+    password from enable_rest_auth / enable_rest_auth_k8s). service=None omits
+    the XDN header (direct K8s access). An already existing user counts as
+    created. Returns the number of users available."""
+    if (request or WP_REQUEST) != "loginedit":
+        return 0
+    print(f"   [setup] Creating {count} subscriber users u0..u{count - 1} ...")
+    headers = {"Content-Type": "application/json",
+               "Authorization": _wp_rest_auth_header()}
+    if service:
+        headers["XDN"] = service
+    ok = 0
+    for k in range(count):
+        body = json.dumps({"username": f"u{k}", "password": password,
+                           "email": f"u{k}@example.com", "roles": ["subscriber"]})
+        for attempt in range(1, 4):
+            try:
+                r = requests.post(f"http://{host}:{port}/?rest_route=/wp/v2/users",
+                                  headers=headers, data=body, timeout=15)
+                if r.status_code in (200, 201) or (
+                        r.status_code == 400 and "existing_user" in r.text):
+                    ok += 1
+                    break
+                print(f"   WARNING: user u{k} attempt {attempt}: HTTP "
+                      f"{r.status_code} {r.text[:150]}")
+            except Exception as e:
+                print(f"   WARNING: user u{k} attempt {attempt} failed ({e})")
+            time.sleep(2)
+    print(f"   [setup] Users: {ok}/{count} available")
+    if ok < count:
+        print("   WARNING: some logins will fail (200 on /wp-login.php in per_url stats)")
+    return ok
+
+
+def wp_loginedit_go_args(payloads_path):
+    """Extra get_latency_at_rate.go args for loginedit ([] otherwise).
+
+    Returns the -urls-file (next to payloads_path) and the form Content-Type +
+    test-cookie headers (later -H of the same key wins in the Go client), and
+    sets XDN_NO_REDIRECT=1 / XDN_PER_URL_STATS=1 in os.environ so the Go
+    subprocess inherits them."""
+    if WP_REQUEST != "loginedit":
+        return []
+    os.environ["XDN_NO_REDIRECT"] = "1"
+    os.environ["XDN_PER_URL_STATS"] = "1"
+    return ["-H", f"Content-Type: {WP_FORM_CONTENT_TYPE}",
+            "-H", f"Cookie: {WP_TEST_COOKIE}",
+            "-urls-file", wp_urls_path(payloads_path)]
+
+
+def write_wordpress_payloads(path, post_ids, request=None, password=ADMIN_PASSWORD):
+    """Write the WordPress XML-RPC payloads file (one single-line call per line).
+
+    request (default WP_REQUEST): editpost -> one wp.editPost per post id;
+    upload -> WP_UPLOAD_COUNT wp.uploadFile calls named
+    upload-<n>-__XDN_UNIQ__.jpg (post_ids unused); loginedit -> for
+    K in 0..max(#users, #posts)-1 a login line for u<K % #users> followed by a
+    wp.editPost line for post_ids[K % #posts], plus the matching urls file
+    (wp_urls_path: /wp-login.php, /xmlrpc.php, ...). Returns the line count."""
+    request = request or WP_REQUEST
+    os.makedirs(os.path.dirname(os.path.abspath(str(path))), exist_ok=True)
+    with open(path, "w") as fh:
+        if request == "editpost":
+            for pid in post_ids:
+                fh.write(_xmlrpc_editpost_payload(pid, password) + "\n")
+            n = len(post_ids)
+        elif request == "upload":
+            bits = tiny_jpeg_b64()
+            n = WP_UPLOAD_COUNT or WP_UPLOAD_DEFAULT_COUNT
+            for i in range(n):
+                fh.write(_xmlrpc_uploadfile_payload(
+                    f"upload-{i}-{XDN_UNIQ_TOKEN}.jpg", bits, password) + "\n")
+        elif request == "loginedit":
+            if not post_ids:
+                raise ValueError("loginedit needs seeded post ids")
+            pairs = max(WP_LOGIN_USER_COUNT, len(post_ids))
+            with open(wp_urls_path(path), "w") as uf:
+                for k in range(pairs):
+                    fh.write(_wp_login_form_payload(k % WP_LOGIN_USER_COUNT) + "\n")
+                    fh.write(_xmlrpc_editpost_payload(post_ids[k % len(post_ids)],
+                                                      password) + "\n")
+                    uf.write(f"{WP_LOGIN_PATH}\n{WP_XMLRPC_PATH}\n")
+            n = 2 * pairs
+            print(f"   [setup] Wrote {n} loginedit urls -> {wp_urls_path(path)}")
+        else:
+            raise ValueError(f"unknown WordPress request {request!r}")
+    print(f"   [setup] Wrote {n} XML-RPC {request} payloads -> {path}")
+    return n
+
+
 def install_wordpress(host, port, service):
     """Submit the WordPress installation form."""
     print(f"   Submitting WordPress installation form to {host} ...")
@@ -496,8 +782,13 @@ def setup_wordpress(primary, port, service):
     return True
 
 
-def seed_wordpress(primary, port, service, count, results_dir):
-    """Create seed posts and write XML-RPC editPost payloads file.
+def seed_wordpress(primary, port, service, count, results_dir, request=None):
+    """Create seed posts and write the XML-RPC payloads file (xmlrpc_payloads.txt).
+
+    request (default WP_REQUEST, i.e. editpost unless configured): editpost =
+    wp.editPost on the seeded posts; upload = wp.uploadFile lines (see
+    write_wordpress_payloads). The same 200 posts are seeded either way, so the
+    database starts identical for both workloads.
 
     Returns the list of created post IDs.
     """
@@ -520,15 +811,13 @@ def seed_wordpress(primary, port, service, count, results_dir):
         else:
             print(f"   WARNING: seed post '{title}' failed, continuing")
     print(f"   [setup] Seed complete: {len(seed_ids)}/{count} posts created")
+    # loginedit only: subscribers u0..u199 (no-op for editpost/upload)
+    seed_wordpress_users(primary, port, service, request=request)
 
-    # Write XML-RPC editPost payloads file
+    # Write XML-RPC payloads file (editPost by default, or uploadFile)
     payloads_file = os.path.join(results_dir, "xmlrpc_payloads.txt")
     os.makedirs(results_dir, exist_ok=True)
-    print(f"   [setup] Writing {len(seed_ids)} XML-RPC editPost payloads -> {payloads_file} ...")
-    with open(payloads_file, "w") as fh:
-        for pid in seed_ids:
-            fh.write(_xmlrpc_editpost_payload(pid, ADMIN_PASSWORD) + "\n")
-    print(f"   [setup] Done: {len(seed_ids)} payloads written.")
+    write_wordpress_payloads(payloads_file, seed_ids, request=request)
     return seed_ids
 
 
@@ -966,7 +1255,11 @@ def get_workload_args(app_name, primary, port, service, results_dir):
     url = f"http://{primary}:{port}{wl['url_path']}"
 
     headers = ["-H", f"XDN: {svc}"]
-    if wl.get("content_type"):
+    loginedit = app_name == "wordpress" and WP_REQUEST == "loginedit"
+    if loginedit:
+        headers += ["-H", f"Content-Type: {WP_FORM_CONTENT_TYPE}",
+                    "-H", f"Cookie: {WP_TEST_COOKIE}"]
+    elif wl.get("content_type"):
         headers += ["-H", f"Content-Type: {wl['content_type']}"]
 
     extra_args = []
@@ -983,6 +1276,11 @@ def get_workload_args(app_name, primary, port, service, results_dir):
     if wl.get("uses_urls_file"):
         urls_path = os.path.join(results_dir, "reservation_urls.txt")
         extra_args += ["-urls-file", urls_path]
+    if loginedit:
+        # alternating /wp-login.php, /xmlrpc.php (resolved against url's host)
+        extra_args += ["-urls-file", os.path.join(results_dir, WP_URLS_FILENAME)]
+        os.environ["XDN_NO_REDIRECT"] = "1"
+        os.environ["XDN_PER_URL_STATS"] = "1"
 
     # Default body placeholder (Go client needs a positional arg even with payloads-file)
     if wl.get("payload"):

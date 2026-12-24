@@ -9,7 +9,8 @@ cannot contaminate later measurements.
 Run from the eval/ directory:
     python3 run_load_pb_reflex_app.py --app wordpress [--rates 100,200,...] \
         [--duration 60] [--skip-setup] [--sanity-check] [--sample-latency] \
-        [--fixed-accumulation] [--jfr] [--apache-timing]
+        [--fixed-accumulation] [--jfr] [--apache-timing] \
+        [--wp-request {editpost,upload}] [--upload-px 32]
 
 Valid apps: wordpress, bookcatalog, tpcc, hotelres (NOT synth — stays separate)
 
@@ -51,10 +52,13 @@ from pb_common import (
 
 from pb_app_configs import (
     APP_CONFIGS,
+    add_wp_request_args,
+    apply_wp_request_args,
     check_app_ready,
     get_workload_args,
     seed_app,
     setup_app,
+    wp_upload_count_for,
 )
 
 # ── Constants ────────────────────────────────────────────────────────────────
@@ -277,6 +281,7 @@ def parse_args():
         "--apache-timing", action="store_true",
         help="Enable Apache %%D response header for per-request timing (WordPress only)",
     )
+    add_wp_request_args(p)  # --wp-request {editpost,upload}, --upload-px, --upload-count
     return p.parse_args()
 
 
@@ -303,6 +308,9 @@ if __name__ == "__main__":
     warmup_duration = args.warmup_duration
     warmup_rate = cfg["warmup_rate"]
     avg_latency_threshold_ms = cfg["avg_latency_threshold_ms"]
+    if app_name == "wordpress":
+        apply_wp_request_args(args, wp_upload_count_for(
+            max(rates), load_duration, warmup_duration, warmup_rate))
 
     # Inject optional JVM flags
     if args.sample_latency or args.sanity_check:

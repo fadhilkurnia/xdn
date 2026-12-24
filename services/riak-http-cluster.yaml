@@ -1,0 +1,41 @@
+# Riak KV (asynchronous writes) behind the uniform HTTP KV shim, as an XDN
+# cluster-mode pod.
+#
+# Riak's default is w=quorum over n_val=3 — a QUORUM shape. The async shape
+# measured here comes from bucket props w=1, dw=0 (and r=1 for reads), set by
+# the member entrypoint on the `bw` bucket and also passed per request by the
+# shim. n_val defaults to the cluster size so the write fans out across the
+# whole ring, matching the RF=N convention cassandra/scylla use in this figure.
+#
+# Caveat worth recording: Riak chooses the coordinating vnode from the key's
+# ring position, so even at w=1 a write can cross one hop to a remote
+# coordinator. That is Riak's design, not shim routing.
+#
+# Formation: ordinals > 0 stage `riak-admin cluster join` against replica-0;
+# replica-0 waits for all N-1 joins then commits the plan in one ring
+# transition and waits for member-status to show every member valid.
+#
+# Build first:  docker build -t xdn-riak-cluster:test services/riak-cluster/
+#               docker build -t xdn-riak-http:test services/riak-http/
+# Launch:       xdn cluster launch riakkv -f services/riak-http-cluster.yaml -n 5
+mode: cluster
+peer_port: 8098               # HTTP API; erlang distribution + handoff use their own ports
+num_replicas: 5
+state: riak:/var/lib/riak/
+components:
+  - riak:
+      image: xdn-riak-cluster:test
+      stateful: true
+      expose: 8098
+      environments:
+        - XDN_RIAK_BUCKET: bw
+        - XDN_RIAK_W: "1"
+        - XDN_RIAK_DW: "0"
+  - frontend:
+      image: xdn-riak-http:test
+      port: 8080
+      entry: true
+      environments:
+        - XDN_RIAK_BUCKET: bw
+        - XDN_RIAK_W: "1"
+        - XDN_RIAK_DW: "0"

@@ -1,0 +1,77 @@
+# Hibari release build (attempt 4). See README.md for why 1-3 failed.
+#
+# hibari/hibari alone is NOT buildable: rebar.config lists all 17 deps as
+# LOCAL paths under lib/, and upstream populates lib/ with Google's `repo`
+# tool from hibari/manifests (hibari-default.xml), whose remote is
+# git://github.com/hibari/ — a protocol GitHub no longer serves. So we clone
+# the 16 manifest projects ourselves at the paths the manifest specifies.
+#
+# OTP: rebar.config has {require_otp_vsn, "R16|17|18"}; erlang:17 matches and
+# is what upstream master CI used (17.5 / R16B03-1).
+FROM erlang:17
+
+# erlang:17 is Debian jessie, whose apt repos are archived (attempt 1 died on
+# `apt-get update` returning 100). The base already ships git and make, so no
+# apt is needed — verify that up front and fail fast if not.
+RUN git --version && make --version | head -1 \
+ && erl -noshell -eval 'io:format("OTP ~s~n",[erlang:system_info(otp_release)]),halt().'
+
+RUN git clone --depth 1 -b master https://github.com/hibari/hibari /src
+WORKDIR /src
+
+# name (hyphens) -> path (underscores), exactly as hibari-default.xml maps them.
+RUN mkdir -p lib && cd lib && set -e && \
+    for pair in cluster-info:cluster_info \
+                congestion-watcher:congestion_watcher \
+                gmt-util:gmt_util \
+                partition-detector:partition_detector \
+                pmod_transform:pmod_transform \
+                ubf:ubf \
+                ubf-thrift:ubf_thrift \
+                gdss-brick:gdss_brick \
+                gdss-client:gdss_client \
+                gdss-admin:gdss_admin \
+                gdss-ubf-proto:gdss_ubf_proto \
+                lager:lager \
+                meck:meck \
+                qc:qc \
+                edown:edown \
+                asciiedoc:asciiedoc ; do \
+      name=${pair%%:*}; path=${pair##*:}; \
+      echo "--- cloning $name -> lib/$path"; \
+      git clone --depth 1 -b master https://github.com/hibari/$name $path; \
+    done && ls -1
+
+# rebar.config declares {lager, "2.0.*", "lib/lagar"} — an upstream TYPO (the
+# manifest says lib/lager). Provide both spellings so whichever rebar reads
+# resolves.
+RUN cp -a lib/lager lib/lagar
+# rebar.config also lists {eper, "0.96.*", "lib/eper"}, which the manifest
+# omits; hibari/eper exists, so clone it rather than let the dep dangle.
+RUN git clone --depth 1 -b master https://github.com/hibari/eper lib/eper || true
+
+# The tree vendors ./rebar (rebar2). There is NO `make deps` and no
+# `make rel`: `make compile` = ./rebar compile, `make generate` = ./rebar
+# generate (reltool), which lands the release in rel/hibari.
+
+# rebar aborts AFTER compiling everything, on a version check for three
+# doc/test-only deps whose hibari forks carry a git-sha in .app.src that can
+# never match the requested regex:
+#   WARN: lib/qc/src/qc.app.src has version "04f8ef2"; requested regex v2.0.1
+#   Dependency not available: qc-v2.0.1 / edown-0.3.* / asciiedoc-0.2.*
+# None of the three is in rel/reltool.config's release app list, so the
+# release does not need them. Relax ONLY their version constraints (a build
+# config tweak, not a source patch) and leave every other dep pinned.
+RUN sed -i -e 's/{qc, *"v2\.0\.1"/{qc,                ".*"/' \
+           -e 's/{edown, *"0\.3\.\*"/{edown,             ".*"/' \
+           -e 's/{asciiedoc, *"0\.2\.\*"/{asciiedoc,         ".*"/' rebar.config \
+ && sed -n '/{deps,/,/]}/p' rebar.config
+
+# The tree vendors ./rebar (rebar2). There is NO `make deps` and no
+# `make rel`. Note `generate: clean compile` in the Makefile, so `make
+# generate` recompiles from scratch; the explicit compile below is just a
+# fast, readable failure signal.
+RUN ./rebar compile
+RUN make generate
+RUN ls -la rel/hibari/bin/ rel/hibari/ && test -x rel/hibari/bin/hibari \
+ && echo "RELEASE-BUILT-OK"

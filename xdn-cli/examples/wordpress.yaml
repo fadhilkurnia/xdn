@@ -13,6 +13,9 @@ components:
       image: wordpress:6.5.4-apache
       port: 80
       entry: true
+      # static file: 200 before and after WordPress is installed
+      healthcheck:
+        path: /license.txt
       environments:
         - WORDPRESS_DB_HOST: database
         - WORDPRESS_DB_USER: root

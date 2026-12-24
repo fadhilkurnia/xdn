@@ -2,6 +2,15 @@
 // reports latency percentiles plus success rate over a fixed duration.
 // Usage (POST): go run get_latency_at_rate.go [-H "Key: Value"] [-X POST] <url> <json_payload> <duration_seconds> <target_rate>
 // Usage (GET):  go run get_latency_at_rate.go [-H "Key: Value"] -X GET <url> <duration_seconds> <target_rate>
+// Opt-in environment knobs (defaults unchanged when unset):
+//   XDN_SEQUENTIAL=1    closed loop, one request at a time (target rate ignored)
+//   XDN_NO_REDIRECT=1   do not follow redirects; 3xx responses count as success
+//   XDN_PER_URL_STATS=1 also print one "per_url: path=... n=... ok=... avg_ms=...
+//                       median_ms=... p90_ms=... p99_ms=... statuses=..." line
+//                       per request URL path
+// -urls-file entries that start with "/" are resolved against the scheme+host
+// of the positional <url>. With both -urls-file and -payloads-file, request i
+// uses urls[i % len(urls)] and payloads[i % len(payloads)] (lockstep).
 // Examples:
 //   go run eval/get_latency_at_rate.go -X GET http://localhost:8000/key 30 200
 //   go run eval/get_latency_at_rate.go -X GET http://localhost:8000/key "" 30 200
@@ -18,6 +27,7 @@ import (
 	"math/rand"
 	"net/http"
 	"net/http/cookiejar"
+	neturl "net/url"
 	"os"
 	"sort"
 	"strconv"
@@ -28,11 +38,37 @@ import (
 	"time"
 )
 
+// uniqToken, when present in a request body, is replaced by "<runTag>-<seq>"
+// (runTag = this process's start time in base 36, seq = request number, "s" for
+// the sanity request), so every request body is unique even across separate
+// runs over the same -payloads-file (e.g. WordPress wp.uploadFile file names).
+// Bodies without the token are sent unchanged.
+const uniqToken = "__XDN_UNIQ__"
+
 type result struct {
 	latency    time.Duration
 	success    bool
 	statusCode int    // 0 means connection error
 	errMsg     string // first few chars of error message (for diagnostics)
+	path       string // URL path of the request (for XDN_PER_URL_STATS)
+}
+
+// noRedirect (XDN_NO_REDIRECT=1): redirects are not followed and a 3xx
+// response counts as success (e.g. a successful POST /wp-login.php -> 302).
+var noRedirect = os.Getenv("XDN_NO_REDIRECT") == "1"
+
+func isSuccess(code int) bool {
+	if code >= http.StatusOK && code < http.StatusMultipleChoices {
+		return true
+	}
+	return noRedirect && code >= http.StatusMultipleChoices && code < http.StatusBadRequest
+}
+
+func urlPath(u string) string {
+	if parsed, err := neturl.Parse(u); err == nil && parsed.Path != "" {
+		return parsed.Path
+	}
+	return u
 }
 
 func percentile(sorted []float64, p float64) float64 {
@@ -114,7 +150,7 @@ func sanityCheck(client *http.Client, method string, url string, payload string,
 			os.Exit(1)
 		}
 		responseBody := strings.TrimSpace(string(respBytes))
-		if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+		if isSuccess(resp.StatusCode) {
 			fmt.Printf("example_response_status: %s\n", resp.Status)
 			fmt.Printf("example_response_body: %s\n", responseBody)
 			return
@@ -151,10 +187,12 @@ func main() {
 	methodArg := flag.String("X", "POST", "HTTP method (POST, PUT, or GET)")
 	var payloadsFile string
 	flag.StringVar(&payloadsFile, "payloads-file", "",
-		"File with one POST body per line; payloads cycle round-robin across requests")
+		"File with one POST body per line; payloads cycle round-robin across requests "+
+			"(the token "+uniqToken+" in a body is replaced by a per-request unique id)")
 	var urlsFile string
 	flag.StringVar(&urlsFile, "urls-file", "",
-		"File with one URL per line; URLs cycle round-robin across requests")
+		"File with one URL per line; URLs cycle round-robin across requests "+
+			"(a line starting with \"/\" is resolved against the scheme+host of <url>)")
 	readRatio := flag.Float64("read-ratio", 0.0,
 		"Fraction of requests that are GET reads (0.0=all writes, 1.0=all reads). Requires -read-url.")
 	readURL := flag.String("read-url", "",
@@ -237,6 +275,17 @@ func main() {
 			fmt.Fprintf(os.Stderr, "-urls-file is empty\n")
 			os.Exit(1)
 		}
+		base, perr := neturl.Parse(url)
+		for i, u := range urls {
+			if !strings.HasPrefix(u, "/") {
+				continue
+			}
+			if perr != nil || base.Scheme == "" || base.Host == "" {
+				fmt.Fprintf(os.Stderr, "cannot resolve relative -urls-file entry %q against %q\n", u, url)
+				os.Exit(1)
+			}
+			urls[i] = base.Scheme + "://" + base.Host + u
+		}
 	}
 
 	headers := make([]struct {
@@ -291,15 +340,23 @@ func main() {
 		Transport: transport,
 		Timeout:   30 * time.Second,
 	}
+	var checkRedirect func(*http.Request, []*http.Request) error
+	if noRedirect {
+		checkRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		sharedClient.CheckRedirect = checkRedirect
+	}
 	newClient := func() *http.Client {
 		if !*enableCookies {
 			return sharedClient
 		}
 		j, _ := cookiejar.New(nil)
 		return &http.Client{
-			Transport: transport,
-			Timeout:   30 * time.Second,
-			Jar:       j,
+			Transport:     transport,
+			Timeout:       30 * time.Second,
+			Jar:           j,
+			CheckRedirect: checkRedirect,
 		}
 	}
 
@@ -307,11 +364,14 @@ func main() {
 	if len(urls) > 0 {
 		sanityURL = urls[0]
 	}
-	sanityCheck(newClient(), method, sanityURL, payload, headers)
+	runTag := strconv.FormatInt(time.Now().UnixNano(), 36)
+	sanityCheck(newClient(), method, sanityURL,
+		strings.ReplaceAll(payload, uniqToken, runTag+"-s"), headers)
 
 	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
 
 	var payloadCounter int64
+	var uniqCounter int64
 	var urlCounter int64
 
 	start := time.Now()
@@ -322,7 +382,15 @@ func main() {
 	maxSeconds := int(durationSeconds) + 60
 	perSecondSuccess := make([]int64, maxSeconds)
 
-	results := make(chan result, 1024)
+	// XDN_SEQUENTIAL=1: closed loop with one client -- each request is sent as soon
+	// as the previous response arrives (no Poisson pacing, no overlap), so latency
+	// carries no queueing. The target rate is then ignored.
+	sequential := os.Getenv("XDN_SEQUENTIAL") == "1"
+	resultsCap := 1024
+	if sequential {
+		resultsCap = 1 << 20
+	}
+	results := make(chan result, resultsCap)
 	var wg sync.WaitGroup
 	totalSent := 0
 
@@ -332,6 +400,8 @@ func main() {
 			time.Sleep(next.Sub(now))
 		}
 
+		// request index shared by -urls-file and -payloads-file (lockstep)
+		reqIdx := int64(totalSent)
 		totalSent++
 		wg.Add(1)
 		// Each goroutine models an independent client. With cookies enabled,
@@ -350,21 +420,30 @@ func main() {
 			}
 
 			if len(urls) > 0 {
-				idx := atomic.AddInt64(&urlCounter, 1) - 1
-				thisURL = urls[idx%int64(len(urls))]
+				atomic.AddInt64(&urlCounter, 1)
+				thisURL = urls[reqIdx%int64(len(urls))]
 			}
 			var body io.Reader
 			if thisMethod == http.MethodPost || thisMethod == http.MethodPut {
 				thisPayload := payload
-				if len(payloads) > 0 {
+				if len(payloads) > 0 && len(urls) > 0 {
+					// lockstep: request i sends payloads[i] to urls[i]
+					thisPayload = payloads[reqIdx%int64(len(payloads))]
+				} else if len(payloads) > 0 {
 					idx := atomic.AddInt64(&payloadCounter, 1) - 1
 					thisPayload = payloads[idx%int64(len(payloads))]
 				}
+				if strings.Contains(thisPayload, uniqToken) {
+					seq := atomic.AddInt64(&uniqCounter, 1) - 1
+					thisPayload = strings.ReplaceAll(thisPayload, uniqToken,
+						runTag+"-"+strconv.FormatInt(seq, 10))
+				}
 				body = bytes.NewBufferString(thisPayload)
 			}
+			thisPath := urlPath(thisURL)
 			req, reqErr := http.NewRequest(thisMethod, thisURL, body)
 			if reqErr != nil {
-				results <- result{success: false}
+				results <- result{success: false, path: thisPath}
 				return
 			}
 			if (thisMethod == http.MethodPost || thisMethod == http.MethodPut) && !hasHeader(headers, "Content-Type") {
@@ -381,21 +460,26 @@ func main() {
 				if len(errStr) > 80 {
 					errStr = errStr[:80]
 				}
-				results <- result{latency: latency, success: false, statusCode: 0, errMsg: errStr}
+				results <- result{latency: latency, success: false, statusCode: 0, errMsg: errStr, path: thisPath}
 				return
 			}
 			io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
-			success := resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices
+			success := isSuccess(resp.StatusCode)
 			if success {
 				sec := int(time.Since(start).Seconds())
 				if sec >= 0 && sec < len(perSecondSuccess) {
 					atomic.AddInt64(&perSecondSuccess[sec], 1)
 				}
 			}
-			results <- result{latency: latency, success: success, statusCode: resp.StatusCode}
+			results <- result{latency: latency, success: success, statusCode: resp.StatusCode, path: thisPath}
 		}()
 
+		if sequential {
+			wg.Wait()
+			next = time.Now()
+			continue
+		}
 		interval := rng.ExpFloat64() / targetRate
 		if interval < 0 {
 			interval = 0
@@ -412,7 +496,29 @@ func main() {
 	successCount := 0
 	statusCounts := make(map[int]int)
 	errMsgCounts := make(map[string]int)
+	type urlStats struct {
+		n, ok     int
+		latencies []float64
+		statuses  map[int]int
+	}
+	perURLStats := os.Getenv("XDN_PER_URL_STATS") == "1"
+	perURL := make(map[string]*urlStats)
 	for res := range results {
+		if perURLStats {
+			st := perURL[res.path]
+			if st == nil {
+				st = &urlStats{statuses: make(map[int]int)}
+				perURL[res.path] = st
+			}
+			st.n++
+			if res.success {
+				st.ok++
+			}
+			st.statuses[res.statusCode]++
+			if res.latency > 0 {
+				st.latencies = append(st.latencies, float64(res.latency)/float64(time.Millisecond))
+			}
+		}
 		if res.success {
 			successCount++
 		}
@@ -485,6 +591,40 @@ func main() {
 		fmt.Println("--- error_messages ---")
 		for msg, count := range errMsgCounts {
 			fmt.Printf("  [%d] %s\n", count, msg)
+		}
+	}
+
+	// XDN_PER_URL_STATS=1: the same latency stats per request URL path
+	// (statuses: code:count, 0 = connection error).
+	if perURLStats {
+		paths := make([]string, 0, len(perURL))
+		for p := range perURL {
+			paths = append(paths, p)
+		}
+		sort.Strings(paths)
+		for _, p := range paths {
+			st := perURL[p]
+			sort.Float64s(st.latencies)
+			avg := 0.0
+			for _, v := range st.latencies {
+				avg += v
+			}
+			if len(st.latencies) > 0 {
+				avg /= float64(len(st.latencies))
+			}
+			codes := make([]int, 0, len(st.statuses))
+			for c := range st.statuses {
+				codes = append(codes, c)
+			}
+			sort.Ints(codes)
+			parts := make([]string, 0, len(codes))
+			for _, c := range codes {
+				parts = append(parts, fmt.Sprintf("%d:%d", c, st.statuses[c]))
+			}
+			fmt.Printf("per_url: path=%s n=%d ok=%d avg_ms=%.2f median_ms=%.2f p90_ms=%.2f p99_ms=%.2f statuses=%s\n",
+				p, st.n, st.ok, avg, percentile(st.latencies, 0.5),
+				percentile(st.latencies, 0.9), percentile(st.latencies, 0.99),
+				strings.Join(parts, ","))
 		}
 	}
 

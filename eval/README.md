@@ -5,6 +5,34 @@ systems across multiple applications. Scripts are organized by application
 determinism: **deterministic** apps use active replication (Paxos/RSM) and
 **non-deterministic** apps use primary-backup replication.
 
+## Host tuning for latency measurements (required)
+
+Every XDN host that runs a replica must keep its CPUs out of deep idle states
+while an experiment runs. A request crosses many thread hand-offs (Netty,
+coordinator, Paxos, NIO reader/worker/logger/sender, on every replica); on an
+idle host each hand-off wakes a core from C6 (about 130 us exit latency on
+Xeon E5 v4), which added ~460 us to a ~750 us request on CloudLab xl170
+(see `eval/datasets/cloudlab-netlat/2026-10-08-xdn-breakdown/`). Numbers taken
+without this tuning are not comparable with numbers taken with it.
+
+`bin/xdn-host-tune.sh on|off|status` does this on the host: it holds
+`/dev/cpu_dma_latency` at 0 (a detached holder process), sets the
+`performance` cpufreq governor, and optionally sets `net.core.busy_poll`.
+It is invoked automatically:
+
+- `bin/gpServer.sh start` runs it on every node it launches (local or via
+  ssh) and `stop`/`forceclear` revert it; this covers `bin/xdnd start-all`
+  and all `eval/run_*.py` scripts, which start nodes through gpServer.
+- `bin/xdn-cluster-up.sh` runs it on every node before launching Java.
+
+Opt out with `XDN_HOST_TUNE=0`. `XDN_HOST_TUNE_BUSY_POLL_US=50` additionally
+enables kernel busy polling; measured on xl170 it gave no further gain once
+C-states were off, so it stays off by default. Scripts that stop a pod
+without gpServer (for example a hand-written pod-stop) should run
+`bin/xdn-host-tune.sh off` on each host. Ad-hoc latency probes (sockperf,
+perftest, the breakdown probe) should run with the tuning on for the same
+reason.
+
 ## Deterministic Apps (Active Replication)
 
 Use `run_load_ar_*.py` to deploy a service and sweep through request rates,
@@ -138,7 +166,11 @@ python eval/run_load_pb_openebs_app.py --app bookcatalog --skip-k8s --skip-opene
 ```
 
 Apps: `wordpress`, `bookcatalog`, `tpcc`, `hotelres`, `synth`.
-Extra flags: `--skip-k8s`, `--skip-disk-prep`, `--skip-openebs`, `--skip-deploy`.
+Extra flags: `--skip-k8s`, `--skip-disk-prep`, `--skip-openebs`, `--skip-deploy`,
+`--disk <dev>` (pool device when the nodes have no NVMe, e.g. xl170:
+`/dev/emulab/sec2-openebs` from `prep_xl170_storage.sh`), `--unset-app-env NAME`,
+`--storage-class openebs-hostpath` (unreplicated local PVC),
+`--wp-request {editpost,upload}` / `--upload-px N` (WordPress write request).
 
 ### `run_load_pb_distdb_app.py`
 
@@ -167,9 +199,30 @@ CRIU checkpoint/restore baseline using `BaselineCriuReplica.java` proxy.
 ```
 python eval/run_load_pb_criu_app.py --app wordpress --rates 1,100,200
 python eval/run_load_pb_criu_app.py --app bookcatalog
+python eval/run_load_pb_criu_app.py --app wordpress --mode nilicon --epoch-ms 30 --rates 5
 ```
 
-Apps: `wordpress`, `bookcatalog`.
+Apps: `wordpress`, `bookcatalog`. Modes (`--mode`):
+
+- `batch` (default): batches of <=8 requests; after each batch an incremental
+  `criu pre-dump` and (with `CRIU_EXTRA_JAVA_OPTS="-Dcriu.output.commit=true
+  -Dcriu.incremental.sync=true"`) an rsync over a new ssh connection to a majority
+  before the responses are released.
+- `nilicon` (`-Dcriu.mode=nilicon`, `CriuNiliconEngine`): NiLiCon/Remus-style
+  epochs with output commit. Requests execute immediately; every `--epoch-ms`
+  (default 30; skipped when nothing arrived) an incremental `pre-dump --track-mem`
+  streams dirty pages through a local tee to a pre-spawned `criu page-server` on
+  each backup (one per checkpoint), the non-page images go over a persistent TCP
+  link to `CriuNiliconBackup`, and the epoch's responses are released when 1 of 2
+  backups ACKed both, in epoch order (the next epoch executes meanwhile). The
+  runner starts/stops `CriuNiliconBackup` on the backups (criu needed there too)
+  and copies `nilicon_{ckpt,req}_rate<N>.csv` (per-checkpoint freeze/dump/pages/
+  metadata/commit times; per-request exec/epoch-wait/checkpoint-wait) and
+  `nilicon_summary_rate<N>.json` into the results dir.
+
+Both modes replicate only the checkpointed container's memory (MySQL for
+WordPress); on-disk files (the MySQL datadir) are not copied to the backups,
+which favors this baseline.
 
 ### Synth validation scripts
 
@@ -395,6 +448,46 @@ Bootstraps OpenEBS storage in the Kubernetes cluster.
 
 ```
 python eval/init_openebs.py <node1> <node2> ...
+```
+
+### `prep_xl170_storage.sh`
+
+On CloudLab xl170 nodes (one SATA SSD, no NVMe, ~16 GB root fs): carves the
+spare partition (`/dev/sda4`) or the existing `emulab` VG into an ext4 `/mydata`
+(COLO images, unreplicated state) plus raw LVs `/dev/emulab/sec2-openebs`
+(Mayastor pool) and `/dev/emulab/sec2-drbd` (DRBD backing). Run on each replica:
+
+```
+for h in 10.10.1.1 10.10.1.2 10.10.1.3; do ssh $h 'sudo bash -s' < eval/prep_xl170_storage.sh; done
+```
+
+### `run_sec2_transparent_latency.py`
+
+Section 2 figure: per-request latency at light load (default 5 req/s) for
+unreplicated, kvm (QEMU COLO via `run_colo_wordpress.py`), criu (the CRIU runner
+in `--mode nilicon`; `criu_batch` = the old batch + rsync mode, not in the default
+set), k8slocal
+(the OpenEBS runner with `--storage-class openebs-hostpath`: unreplicated, same
+K8s runtime), openebs, diffuse (+ optional drbd). `--app wordpress` (default) or
+`--app bookcatalog`. See its docstring for the xl170 flags (`--unrepl-dir`,
+`--colo-dir`, `--openebs-disk`, `--drbd-backing-device`) and `eval/colo/README.md`
+for COLO.
+
+WordPress write request: `--wp-request editpost` (default, XML-RPC `wp.editPost`)
+or `--wp-request upload` (XML-RPC `wp.uploadFile` of a flat-colour
+`--upload-px`-square JPEG, default 32 px, `overwrite=false`, a unique file name
+per request). The driver forwards `--wp-request/--upload-px/--upload-count` to
+every runner (`run_load_pb_criu_app.py`, `run_load_pb_openebs_app.py`,
+`run_load_pb_reflex_app.py`, `run_colo_wordpress.py`, which also accept them
+standalone); all payloads come from `pb_app_configs.write_wordpress_payloads()`.
+A 32 px upload creates 1 file and 3 MySQL commits (no sub-sizes: every default
+WordPress sub-size is larger than the source); the 1600x1200 JPEG of
+`papers/diffuse-paper/data/sec2/wordpress-trace/run_trace.sh` creates 6 files and
+8 commits. Only kvm replicates `wp-content/uploads`; the other systems replicate
+the MySQL datadir only. Figure-1 upload run on xl170:
+
+```
+python3 run_sec2_transparent_latency.py --app wordpress --wp-request upload --rate 5 --duration 60 --warmup 15 --unrepl-dir /mydata/sec2_unrepl_wordpress --colo-dir /mydata/colo --openebs-disk /dev/emulab/sec2-openebs --out-dir results/sec2_full_wp_upload1
 ```
 
 ### `init_drbd.py`

@@ -321,6 +321,18 @@ public class ReconfigurationConfig {
         XDN_DEMAND_WINDOW_MINUTES(-1),
 
         /**
+         * Period of a recurring demand (a day), in MILLISECONDS, for the geo-demand profiler
+         * ({@code edu.umass.cs.xdn.XdnGeoDemandProfiler}). {@code 0} (default) turns the
+         * forecast off: placement prices the demand of the last {@code
+         * XDN_DEMAND_WINDOW_MINUTES}. A positive value makes placement price the demand that
+         * was observed one period ago over the NEXT window, that is from {@code now - period}
+         * to {@code now - period + window}: reacting to the last hours of a daily cycle
+         * places replicas where the demand is leaving. Until one period has been observed,
+         * placement prices all demand observed so far. Needs a positive window.
+         */
+        XDN_DEMAND_PERIOD_MS(0L),
+
+        /**
          * Upper bound on how many replicas a single demand-driven reconfiguration may
          * swap (default 1 = rolling relocation). Moving one member per epoch keeps a
          * majority of a self-clustering service (Raft, Paxos) alive throughout a
@@ -333,6 +345,16 @@ public class ReconfigurationConfig {
          * service, so the previous joiner is live before the next member moves.
          */
         XDN_PLACEMENT_COOLDOWN_MS(30_000L),
+
+        /**
+         * A demand-driven placement step is held until every current member of the service
+         * reports (through replica-info) that it has been serving locally for at least this
+         * long and all members are at the same epoch. The cooldown above is a floor; this is
+         * the readiness signal that actually gates the next move, since the reconfigurator
+         * declares an epoch ready on the survivors' majority before a joiner has pulled its
+         * state.
+         */
+        XDN_PLACEMENT_SETTLE_MS(15_000L),
 
         /**
          * After a relocated/joined cluster member starts answering on its entry port, its
@@ -363,6 +385,68 @@ public class ReconfigurationConfig {
          * exactly one leader election instead of one per hop.
          */
         XDN_PLACEMENT_COORDINATOR_LAST(true),
+
+        /**
+         * Gather-then-spread relocation for cluster-mode services with an elected anchor
+         * (leader, primary): the reconfigurator never asks the blackbox to transfer
+         * leadership. To put the anchor at the site the placement search chose, it first
+         * moves every other member to that site (several active replicas must share the
+         * site's geolocation), then retires the current anchor last, so the election the
+         * move forces can only pick a member at that site; it then moves the non-anchor
+         * members, one per epoch, to their target sites and never moves the anchor. With
+         * this on, the search runs over sites (one member per site) and prices every set
+         * with its best anchor site. It applies only to services whose inference found an
+         * anchor, and only while the anchor site has enough nodes to hold the group
+         * (group size minus one); otherwise, and when this is off, the rolling move of
+         * {@code XDN_PLACEMENT_COORDINATOR_LAST} is used.
+         */
+        XDN_PLACEMENT_GATHER_THEN_SPREAD(true),
+
+        /**
+         * With gather-then-spread: run the coordination inference while the group is
+         * gathered on one site. A service without a confident inference is first gathered
+         * at a provisional anchor site (the best one if it were a majority-quorum service
+         * with a leader), probed there, and then spread. With every member on one site the
+         * anchor's peer round trips are equal, so the probe needs only
+         * {@code XDN_INFERENCE_GATHERED_DELTA_MS} instead of a delay above twice their
+         * spread, and clients see a correspondingly smaller latency excursion. Applies only
+         * when some site has as many nodes as the group has members.
+         */
+        XDN_INFERENCE_GATHER_FIRST(true),
+
+        /** One-way probe delay (ms) while the group is gathered on one site. */
+        XDN_INFERENCE_GATHERED_DELTA_MS(20),
+
+        /**
+         * One-way delay (ms) the reconfigurator-driven threshold probe adds to the anchor's
+         * peer links ({@code XdnCoordinationInference}). The probe calls a round shifted when
+         * the write median rises by delta/2, so delta must exceed twice the spread of the
+         * anchor's peer round-trip times, or delaying the near peers (which hands the wait to
+         * the far ones) and delaying the far peers (which changes nothing) look like
+         * non-interchangeable peers. 50 ms suits a metro or regional group; a US-wide group
+         * with peers 25 to 80 ms away needs about 150 ms. Keep it below the service's
+         * failure-detector timeout (etcd elects after 1 s).
+         */
+        XDN_INFERENCE_DELTA_MS(50),
+
+        /**
+         * Smallest relative saving in the modeled mean latency per request that justifies
+         * a demand-driven move (0.10 = 10%). A move costs the departing replica's clients a
+         * restart of the service, and two placements of nearly equal cost would otherwise
+         * flip-flop every cooldown (seen with Redis on 2026-11-09: six moves in nine minutes
+         * between sets that differed by one near-tie member).
+         */
+        XDN_PLACEMENT_MIN_GAIN(0.10),
+
+        /**
+         * Tie-break among placements whose modeled mean latency per request differs by less
+         * than {@code XDN_PLACEMENT_MIN_GAIN}: the one whose modeled write median is lower by
+         * at least this fraction wins (0.10 = 10%). The mean is dominated by the majority
+         * operation, so with 80% reads two leader sites can tie on it while one of them is
+         * clearly faster for every write (rqlite and etcd, 2026-12-18: leader kept at CHI,
+         * 8 ms above the write median with the leader at IAD). 0 or less disables it.
+         */
+        XDN_PLACEMENT_TIE_WRITE_GAIN(0.10),
 
         /**
          * Coordination-aware placement for cluster-mode services: place as many members as
@@ -766,7 +850,24 @@ public class ReconfigurationConfig {
          * writePool = max(4, availableProcessors) * this value.
          * 0 means use default (4).
          */
-        HTTP_AR_WRITE_POOL_MULTIPLIER(4)
+        HTTP_AR_WRITE_POOL_MULTIPLIER(4),
+
+        /**
+         * Use Netty's native epoll transport (Linux only) for the HttpActiveReplica frontend
+         * and the container-facing forwarder client instead of the JDK NIO transport.
+         * Required for HTTP_AR_BUSY_POLL_US; falls back to NIO if the native library is
+         * unavailable.
+         */
+        HTTP_AR_EPOLL(false),
+
+        /**
+         * SO_BUSY_POLL timeout in microseconds applied to every accepted frontend socket and
+         * every forwarder socket when HTTP_AR_EPOLL is on. The kernel then busy-polls the NIC
+         * queue for up to this long inside epoll_wait instead of sleeping for an interrupt,
+         * which removes the interrupt and wake-up latency of each network hop at the cost of a
+         * spinning event-loop thread. 0 disables it.
+         */
+        HTTP_AR_BUSY_POLL_US(0)
 
         ;
 

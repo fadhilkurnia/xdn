@@ -46,3 +46,19 @@ docs/xdn/site/
 services/todo/
 # superseded root-level aws terraform (moved to deployment/aws/ in #56)
 /aws/
+
+# local evaluation scripts and results, kept out of this public repo
+# (files under these paths that are already tracked stay tracked)
+/eval/datasets/
+/eval/sec5/
+/eval/colo/
+/eval/cluster_downtime_probe.py
+/eval/prep_xl170_storage.sh
+/eval/run_colo_wordpress.py
+/eval/run_sec2_rtt_sweep.sh
+/eval/run_sec2_transparent_latency.py
+/eval/sec2_netem.sh
+/eval/wiki_anon_edits_geo.py
+/usxp/
+/atc-artifact-evaluation/
+/test-failure-output.log

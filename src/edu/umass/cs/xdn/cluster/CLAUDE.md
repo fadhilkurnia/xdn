@@ -213,7 +213,15 @@ placement (`XdnGeoDemandProfiler`) is *rolling*: at most
 (25 s) warm-up, so a quorum system never loses its majority during a
 multi-member migration; with `XDN_PLACEMENT_COORDINATOR_LAST` (default on) the
 RC infers the cluster's leader from the bandwidth profiler's traffic fan-out
-and retires it last (one election per migration). Known limits: the RC marks an
+and retires it last (one election per migration). **Gather-then-spread**
+(`XDN_PLACEMENT_GATHER_THEN_SPREAD`, default on, coordination-aware placement
+only) replaces that order for services with an inferred anchor when the target
+anchor site has at least N-1 nodes (ARs with the same geolocation are one
+site): followers move to the anchor site, the leader is retired last so the
+election can only pick a member there, then the non-leaders spread to the
+target sites and the leader never moves (up to 2N-1 moves; rqlite on the
+c220g5 pod: write p50 40 ms vs 137 ms with the rolling move). With too few
+nodes at the anchor site it falls back to the rolling move. Known limits: the RC marks an
 epoch READY on the survivors' majority and does not re-send START_EPOCH to a
 straggling joiner (mitigated by a joiner-side retry loop, 10 s × 60), and a
 survivor without a running member refuses to start from empty state (unsafe

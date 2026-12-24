@@ -61,6 +61,26 @@ import org.json.JSONObject;
  */
 public class XdnReplicaCoordinator<NodeIDType> extends AbstractReplicaCoordinator<NodeIDType> {
 
+  /**
+   * The request matchers of every service this node hosts, for code outside the coordinator that
+   * must classify a request as a read or a write with the service's own declarations (the
+   * geo-demand profiler: its sample is taken on a path where the request may still carry the
+   * default matchers, so etcd's POSTed range reads were counted as writes on 2026-11-09).
+   */
+  private static final java.util.concurrent.ConcurrentHashMap<String, List<RequestMatcher>>
+      MATCHERS_BY_SERVICE = new java.util.concurrent.ConcurrentHashMap<>();
+
+  private static void registerMatchers(String serviceName, ServiceProperty property) {
+    if (property != null && property.getRequestMatchers() != null) {
+      MATCHERS_BY_SERVICE.put(serviceName, property.getRequestMatchers());
+    }
+  }
+
+  /** Declared request matchers of a hosted service, or null when unknown here. */
+  public static List<RequestMatcher> declaredMatchers(String serviceName) {
+    return MATCHERS_BY_SERVICE.get(serviceName);
+  }
+
   // ── Sampling-based latency profiler (enable via -DXDN_COORD_PROFILER=true) ──
   private static final boolean COORD_PROFILER_ENABLED =
       Boolean.parseBoolean(System.getProperty("XDN_COORD_PROFILER", "false"));
@@ -180,6 +200,7 @@ public class XdnReplicaCoordinator<NodeIDType> extends AbstractReplicaCoordinato
 
     // initialize empty service -> service-property mapping
     this.serviceProperties = new ConcurrentHashMap<>();
+    MATCHERS_BY_SERVICE.clear();
 
     // registering all request types handled by XDN,
     // including all request types of each coordination managers.
@@ -1009,6 +1030,7 @@ public class XdnReplicaCoordinator<NodeIDType> extends AbstractReplicaCoordinato
         && this.xdnGigapaxosApp != null) {
       request.setBandwidth(this.xdnGigapaxosApp.getBandwidthSnapshot(serviceName));
       request.setClusterReplica(this.xdnGigapaxosApp.getClusterReplicaName(serviceName));
+      request.setClusterServingForMs(this.xdnGigapaxosApp.getClusterServingForMs(serviceName));
       request.setLatency(
           this.clusterLatencyWindows
               .computeIfAbsent(serviceName, k -> new XdnLatencyWindow())
@@ -1152,6 +1174,7 @@ public class XdnReplicaCoordinator<NodeIDType> extends AbstractReplicaCoordinato
 
     // Store the service->service-property mapping
     this.serviceProperties.put(serviceName, serviceProperty);
+    registerMatchers(serviceName, serviceProperty);
 
     System.out.printf(
         ">> XDNReplicaCoordinator:%s@%x name=%s coordinator=%s\n",
@@ -1292,6 +1315,7 @@ public class XdnReplicaCoordinator<NodeIDType> extends AbstractReplicaCoordinato
       return true;
     }
     this.serviceProperties.remove(serviceName);
+    MATCHERS_BY_SERVICE.remove(serviceName);
     return coordinator.deleteReplicaGroup(serviceName, epoch);
   }
 
@@ -1367,6 +1391,7 @@ public class XdnReplicaCoordinator<NodeIDType> extends AbstractReplicaCoordinato
     }
     this.serviceCoordinator.put(serviceName, inferred);
     this.serviceProperties.put(serviceName, instance.property);
+    registerMatchers(serviceName, instance.property);
     System.out.printf(
         ">> XDNReplicaCoordinator:%s re-registered recovered service %s with %s (group=%s)%n",
         myNodeID, serviceName, inferred.getClass().getSimpleName(), group);

@@ -1,0 +1,31 @@
+# go-craq (CRAQ chain replication) behind the uniform HTTP KV shim, as an
+# XDN cluster-mode pod.
+#
+# CRAQ = Chain Replication with Apportioned Queries: writes enter at the
+# chain's single coordinator and travel head -> tail, acks back-propagate,
+# and reads are served by ANY node (clean locally, dirty by asking the
+# tail). The coordinator runs with ordinal 0; the chain is ordered by join
+# order, which the member entrypoint makes deterministic by staggering each
+# ordinal's start.
+#
+# Expected shape vs. the redis chain already in the figure: redis relays
+# writes head->tail and reads are local only, so it is a pure PATH. CRAQ
+# adds the back-propagated commit and the dirty-read traffic to the TAIL,
+# which is the distinction the paper can use.
+#
+# Build first:  docker build -t xdn-craq-cluster:test services/craq-cluster/
+#               docker build -t xdn-craq-http:test services/craq-http/
+# Launch:       xdn cluster launch craqkv -f services/craq-http-cluster.yaml -n 5
+mode: cluster
+peer_port: 1235               # node RPC port; the coordinator is on 1234 (ordinal 0)
+num_replicas: 5
+state: craq:/craq-data/
+components:
+  - craq:
+      image: xdn-craq-cluster:test
+      stateful: true
+      expose: 1235
+  - frontend:
+      image: xdn-craq-http:test
+      port: 8080
+      entry: true

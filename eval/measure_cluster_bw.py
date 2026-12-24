@@ -34,6 +34,15 @@ def http(url, headers=None, data=None, timeout=5):
         return resp.status, resp.read().decode()
 
 
+SPREAD = False  # --spread: rotate every request over all frontends
+REJECTS = {}    # frontend -> write rejections (only meaningful with --spread)
+
+
+def pick(ars, n):
+    """Frontend for request n: round-robin under --spread, else the first."""
+    return ars[n % len(ars)] if SPREAD else ars[0]
+
+
 class Sampler(threading.Thread):
     """Polls every AR's replica-info bandwidth section on a fixed cadence.
 
@@ -93,7 +102,7 @@ def drive_httpkv(ars, service, phase, dur):
             pass
 
     write_ar = ars[0]
-    if phase == "write":
+    if phase == "write" and not SPREAD:
         for ar in ars:
             try:
                 put(ar, 0)
@@ -102,28 +111,38 @@ def drive_httpkv(ars, service, phase, dur):
             except Exception:
                 continue
         print(f"[httpkv] write phase drives {write_ar}", flush=True)
+    elif phase == "write":
+        print(f"[httpkv] write phase spread uniformly over {len(ars)} frontends",
+              flush=True)
     deadline = time.time() + dur
     n = 0
+    i = 0  # request counter, including rejected ones, so rotation stays uniform
     while time.time() < deadline:
+        ar = pick(ars, i) if SPREAD else (write_ar if phase == "write" else ars[0])
+        i += 1
         try:
             if phase == "write":
-                put(write_ar, n)
+                put(ar, n)
             else:
-                http(f"http://{ars[0]}/kv/bw-measure-key",
-                     headers={"XDN": service})
+                http(f"http://{ar}/kv/bw-measure-key", headers={"XDN": service})
             n += 1
             time.sleep(0.1)
         except Exception:
-            time.sleep(0.2)
+            if phase == "write":
+                REJECTS[ar] = REJECTS.get(ar, 0) + 1
+            time.sleep(0.2 if not SPREAD else 0.1)
     return n
 
 
 def drive_etcd(ars, service, phase, dur):
-    url = f"http://{ars[0]}/v3/kv/" + ("put" if phase == "write" else "range")
+    op = "put" if phase == "write" else "range"
     key = base64.b64encode(b"bw-measure-key").decode()
     deadline = time.time() + dur
     n = 0
+    i = 0
     while time.time() < deadline:
+        url = f"http://{pick(ars, i)}/v3/kv/{op}"
+        i += 1
         if phase == "write":
             val = base64.b64encode(f"value-{n}-padding-for-measurement".encode()).decode()
             payload = json.dumps({"key": key, "value": val}).encode()
@@ -149,7 +168,10 @@ def drive_rqlite(ars, service, phase, dur):
     )
     deadline = time.time() + dur
     n = 0
+    i = 0
     while time.time() < deadline:
+        base = f"http://{pick(ars, i)}/db/"
+        i += 1
         try:
             if phase == "write":
                 http(
@@ -323,6 +345,10 @@ def main():
     ap.add_argument("--phases", default="idle:30,write:60,read:30")
     ap.add_argument("--sample-interval", type=float, default=2.0)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--spread", action="store_true",
+                    help="send every request round-robin over all --ars frontends "
+                         "(httpkv, etcd, rqlite) instead of sticking to one; "
+                         "rejected writes are counted per frontend")
     ap.add_argument("--mysql-host")
     ap.add_argument("--mysql-port", type=int)
     ap.add_argument("--mysql-password")
@@ -335,6 +361,8 @@ def main():
     args = ap.parse_args()
 
     ars = [a if ":" in a else f"{a}:{args.frontend_port}" for a in args.ars.split(",")]
+    global SPREAD
+    SPREAD = args.spread
     sampler = Sampler(args.service, ars, args.sample_interval)
     sampler.start()
 
@@ -366,7 +394,12 @@ def main():
         else:
             ops = drive_mysql(args.mysql_host, args.mysql_port, args.mysql_password,
                               name, dur)
-        phase_log.append({"name": name, "t0": t0, "t1": time.time(), "ops": ops})
+        entry = {"name": name, "t0": t0, "t1": time.time(), "ops": ops}
+        if SPREAD and name == "write":
+            entry["write_rejects"] = dict(REJECTS)
+            print(f"[phase] write rejections per frontend: {REJECTS or 'none'}",
+                  flush=True)
+        phase_log.append(entry)
         print(f"[phase] {name} done: {ops} ops", flush=True)
 
     time.sleep(2 * args.sample_interval)  # capture the settled tail

@@ -1,0 +1,30 @@
+# ScyllaDB (Dynamo-style leaderless quorum, CQL-compatible) behind the
+# uniform HTTP KV shim, as an XDN cluster-mode pod.
+#
+# The frontend is services/cassandra-http REUSED UNCHANGED: gocql speaks CQL
+# 9042 to Scylla exactly as to Cassandra, pins the LOCAL member as the
+# coordinator, and creates its keyspace with
+# NetworkTopologyStrategy{'dc1': XDN_CLUSTER_SIZE}. The scylla entrypoint
+# therefore forces GossipingPropertyFileSnitch with dc=dc1 so that keyspace
+# is valid (scylla's default SimpleSnitch names the DC "datacenter1").
+#
+# Expected shape: flat fan-out from whichever member received the request,
+# like Cassandra — the implementation differs (seastar, shard-per-core), the
+# coordination shape should not.
+#
+# Build first:  docker build -t xdn-scylla-cluster:test services/scylla-cluster/
+#               docker build -t xdn-cassandra-http:test services/cassandra-http/
+# Launch:       xdn cluster launch scyllakv -f services/scylla-http-cluster.yaml -n 5
+mode: cluster
+peer_port: 7000               # gossip/storage port; CQL is 9042 inside the netns
+num_replicas: 5
+state: scylla:/var/lib/scylla/
+components:
+  - scylla:
+      image: xdn-scylla-cluster:test
+      stateful: true
+      expose: 9042
+  - frontend:
+      image: xdn-cassandra-http:test
+      port: 8080
+      entry: true

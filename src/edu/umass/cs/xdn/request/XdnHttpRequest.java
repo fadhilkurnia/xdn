@@ -389,6 +389,13 @@ public class XdnHttpRequest extends XdnRequest
     return this.behaviors;
   }
 
+  /**
+   * The matchers {@link #getBehaviors()} classifies with (the defaults until a service's are set).
+   */
+  public List<RequestMatcher> getRequestMatchers() {
+    return this.requestMatchers;
+  }
+
   public void setRequestMatchers(List<RequestMatcher> requestMatchers) {
     this.requestMatchers = requestMatchers;
 

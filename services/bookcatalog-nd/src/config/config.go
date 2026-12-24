@@ -94,7 +94,14 @@ func Connect() {
 		isEnableWAL := os.Getenv("ENABLE_WAL")
 		useWAL := isEnableWAL != "" && strings.ToLower(isEnableWAL) == "true"
 		if useWAL {
-			dsn = "file:data/data.db?_journal_mode=WAL&_synchronous=FULL"
+			// SQLITE_SYNC controls the WAL fsync level: FULL (default) fsyncs the
+			// WAL on every commit; NORMAL fsyncs only at checkpoint. Accepts
+			// NORMAL/FULL (case-insensitive); any other value falls back to FULL.
+			syncLevel := strings.ToUpper(strings.TrimSpace(os.Getenv("SQLITE_SYNC")))
+			if syncLevel != "NORMAL" && syncLevel != "FULL" {
+				syncLevel = "FULL"
+			}
+			dsn = fmt.Sprintf("file:data/data.db?_journal_mode=WAL&_synchronous=%s", syncLevel)
 		}
 		d, err := gorm.Open(sqlite.Open(dsn), gormConfig)
 		if err != nil {

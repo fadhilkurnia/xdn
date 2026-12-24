@@ -8,9 +8,18 @@ Generates K8s manifests from per-app config instead of inline YAML per script.
 
 Usage:
     python3 run_load_pb_openebs_app.py --app wordpress [--skip-k8s] [--skip-disk-prep] \
-        [--skip-openebs] [--skip-deploy] [--rates 100,200,500] [--duration 60]
+        [--skip-openebs] [--skip-deploy] [--rates 100,200,500] [--duration 60] \
+        [--disk /dev/emulab/sec2-openebs] [--storage-class openebs-hostpath] \
+        [--wp-request {editpost,upload}] [--upload-px 32]
 
 Valid apps: wordpress, bookcatalog, tpcc, hotelres, synth
+
+Pool disk (--disk): by default the unpartitioned NVMe of each worker is
+auto-detected and freed from the CloudLab "emulab" LVM VG (r6615/r6525/c6620
+nodes). Nodes without NVMe (e.g. xl170: one SATA SSD) need --disk <path>: a
+block device with the same path on all three workers, not mounted and not held
+by LVM/DRBD (it is WIPED), e.g. the raw LV /dev/emulab/sec2-openebs created by
+eval/prep_xl170_storage.sh, or a free partition such as /dev/sda4.
 """
 
 import argparse
@@ -32,8 +41,14 @@ from pb_app_configs import (
     ADMIN_PASSWORD,
     ADMIN_USER,
     APP_CONFIGS,
+    add_wp_request_args,
+    apply_wp_request_args,
     install_wordpress,
     make_synth_workload_payload,
+    seed_wordpress_users,
+    wp_loginedit_go_args,
+    wp_upload_count_for,
+    write_wordpress_payloads,
 )
 from pb_common import (
     AVG_LATENCY_THRESHOLD_MS,
@@ -47,6 +62,9 @@ from pb_common import (
 # ── Constants ─────────────────────────────────────────────────────────────────
 
 K8S_CONTROL_PLANE = "10.10.1.4"
+# StorageClass for the app PVC (--storage-class); openebs-hostpath gives an
+# unreplicated local volume on the same K8s setup, for A/B comparisons.
+STORAGE_CLASS = "openebs-3-replica"
 WORKER_NODES = ["10.10.1.1", "10.10.1.2", "10.10.1.3"]
 APP_NODEPORT = 30080
 
@@ -342,6 +360,43 @@ def wait_for_http(host, port, path="/", timeout_sec=600, header=None):
     return False
 
 
+# Explicit pool disk (--disk); None = auto-detect the NVMe (detect_nvme_disk).
+OPENEBS_DISK = None
+
+
+def openebs_disk(host):
+    """Block device backing the Mayastor DiskPool on `host`."""
+    return OPENEBS_DISK or detect_nvme_disk(host)
+
+
+def _check_explicit_disk(host, dev):
+    """Refuse to wipe an explicit --disk that is missing, mounted, held by
+    LVM/DRBD/dm, or that is the root disk / root partition."""
+    r = _ssh(host, f"readlink -f {dev}", capture=True, check=False)
+    real = (r.stdout or "").strip()
+    if r.returncode != 0 or not real or \
+            _ssh(host, f"test -b {real}", check=False).returncode != 0:
+        raise RuntimeError(f"[{host}] --disk {dev} is not a block device "
+                           f"(on xl170 run eval/prep_xl170_storage.sh first)")
+    kname = real.split("/")[-1]
+    mnt = _ssh(host, f"lsblk -nro MOUNTPOINT {real} | grep -v '^$' || true",
+               capture=True, check=False).stdout.strip()
+    holders = _ssh(host, f"ls /sys/class/block/{kname}/holders 2>/dev/null || true",
+                   capture=True, check=False).stdout.strip()
+    root_src = _ssh(host, "readlink -f $(findmnt -n -o SOURCE /)",
+                    capture=True, check=False).stdout.strip()
+    root_disk = _ssh(host, f"lsblk -no PKNAME {root_src} 2>/dev/null | head -1",
+                     capture=True, check=False).stdout.strip()
+    swap = _ssh(host, "swapon --show=NAME --noheadings 2>/dev/null | xargs -r readlink -f",
+                capture=True, check=False).stdout.split()
+    if mnt or holders or real == root_src or kname == root_disk or real in swap:
+        raise RuntimeError(
+            f"[{host}] refusing to wipe --disk {dev} ({real}): mounted={mnt or '-'} "
+            f"holders={holders or '-'} root={root_src} root_disk={root_disk} "
+            f"swap={swap or '-'}")
+    return real
+
+
 def detect_nvme_disk(host):
     """Return the NVMe data disk to use for OpenEBS (not the OS disk)."""
     result = _ssh(
@@ -406,14 +461,16 @@ def setup_k8s_cluster():
         "> /etc/containerd/config.toml'",
         "sudo systemctl enable --now containerd",
         "sudo systemctl restart containerd",
-        "echo 'KUBELET_EXTRA_ARGS=--container-runtime-endpoint=unix:///run/containerd/containerd.sock' "
-        "| sudo tee /etc/default/kubelet",
+        # --node-ip pins K8s (and Mayastor's host-network NVMe-oF traffic) to the
+        # experiment LAN; otherwise kubelet picks the control-network address.
+        "echo 'KUBELET_EXTRA_ARGS=--container-runtime-endpoint=unix:///run/containerd/containerd.sock "
+        "--node-ip={node_ip}' | sudo tee /etc/default/kubelet",
         "sudo systemctl enable --now kubelet",
     ]
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(all_nodes)) as pool:
         def install_on(host):
             for step in install_steps:
-                _ssh_with_retry(host, step)
+                _ssh_with_retry(host, step.replace("{node_ip}", host))
         futs = [pool.submit(install_on, h) for h in all_nodes]
         for f in futs:
             f.result()
@@ -558,7 +615,15 @@ def setup_k8s_cluster():
 
 
 def prep_disk_one(host):
-    """Shrink the emulab VG by removing the NVMe PV, keeping /mydata alive."""
+    """Shrink the emulab VG by removing the NVMe PV, keeping /mydata alive.
+    With an explicit --disk: only sanity-check and wipe that device."""
+    if OPENEBS_DISK:
+        real = _check_explicit_disk(host, OPENEBS_DISK)
+        print(f"   [{host}] Wiping explicit pool disk {OPENEBS_DISK} ({real}) ...")
+        _ssh(host, f"sudo wipefs -a {OPENEBS_DISK}")
+        _ssh(host, f"sudo dd if=/dev/zero of={OPENEBS_DISK} bs=1M count=100 "
+                   f"oflag=direct status=none")
+        return
     nvme = detect_nvme_disk(host)
     print(f"   [{host}] NVMe disk to free: {nvme}")
 
@@ -637,7 +702,10 @@ def setup_openebs():
     if release_check.returncode != 0:
         _ssh(K8S_CONTROL_PLANE,
              "helm upgrade --install openebs --namespace openebs openebs/openebs "
-             "--create-namespace --set obs.callhome.enabled=false",
+             "--create-namespace --set obs.callhome.enabled=false "
+             # the bundled Loki log stack pulls quay.io/minio/minio, which now
+             # returns 401 and blocks helm on a post-install hook; not needed here
+             "--set loki.enabled=false --set alloy.enabled=false",
              check=False)
 
     # Wait for diskpools CRD
@@ -658,18 +726,35 @@ def setup_openebs():
 
     # Create one DiskPool per worker using the correct NVMe disk
     for ssh_target, kube_node_name in zip(WORKER_NODES, kube_nodes):
-        nvme_disk = detect_nvme_disk(ssh_target)
+        nvme_disk = openebs_disk(ssh_target)
         print(f"   Creating DiskPool on {kube_node_name} using {nvme_disk} ...")
 
-        disk_leaf = nvme_disk.split("/")[-1]
-        id_result = _ssh(
-            ssh_target,
-            f"ls -l /dev/disk/by-id/ | grep nvme-eui | grep '{disk_leaf}' "
-            f"| awk '{{print $9; exit}}'",
-            capture=True,
-        )
-        disk_by_id = id_result.stdout.strip()
-        if not disk_by_id:
+        disk_by_id = ""
+        if OPENEBS_DISK is None:
+            disk_leaf = nvme_disk.split("/")[-1]
+            id_result = _ssh(
+                ssh_target,
+                f"ls -l /dev/disk/by-id/ | grep nvme-eui | grep '{disk_leaf}' "
+                f"| awk '{{print $9; exit}}'",
+                capture=True,
+            )
+            disk_by_id = id_result.stdout.strip()
+        if OPENEBS_DISK is not None:
+            # Mayastor requires a persistent devlink: map the given device (e.g. an
+            # LVM volume) to its /dev/disk/by-id link, preferring dm-uuid-*.
+            devlink = nvme_disk
+            if not nvme_disk.startswith("/dev/disk/by-"):
+                r = _ssh(
+                    ssh_target,
+                    f"t=$(readlink -f {nvme_disk}); for l in /dev/disk/by-id/*; do "
+                    f"[ \"$(readlink -f $l)\" = \"$t\" ] && echo $l; done "
+                    f"| sort -r | grep -m1 -E 'dm-uuid|wwn|dm-name|.' || true",
+                    capture=True, check=False,
+                )
+                devlink = (r.stdout or "").strip() or nvme_disk
+            openebs_disk_uri = f"aio://{devlink}"
+            print(f"   {ssh_target}: pool device {nvme_disk} -> {openebs_disk_uri}")
+        elif not disk_by_id:
             openebs_disk_uri = f"aio://{nvme_disk}"
             print(f"   WARNING: no by-id path found, using raw path: {openebs_disk_uri}")
         else:
@@ -738,7 +823,7 @@ spec:
   resources:
     requests:
       storage: {storage_size}
-  storageClassName: openebs-3-replica
+  storageClassName: {STORAGE_CLASS}
 """
 
 
@@ -1038,24 +1123,8 @@ def enable_rest_auth_k8s():
     return False
 
 
-def _xmlrpc_editpost_payload(post_id, password=ADMIN_PASSWORD):
-    """Generate a single-line XML-RPC wp.editPost payload."""
-    return (
-        '<?xml version="1.0"?>'
-        "<methodCall>"
-        "<methodName>wp.editPost</methodName>"
-        "<params>"
-        "<param><value><int>1</int></value></param>"
-        f"<param><value><string>{ADMIN_USER}</string></value></param>"
-        f"<param><value><string>{password}</string></value></param>"
-        f"<param><value><int>{post_id}</int></value></param>"
-        "<param><value><struct>"
-        "<member><name>post_content</name>"
-        "<value><string>Edit workload test content.</string></value></member>"
-        "</struct></value></param>"
-        "</params>"
-        "</methodCall>"
-    )
+# (the wp.editPost / wp.uploadFile payload builders live in pb_app_configs:
+#  _xmlrpc_editpost_payload, _xmlrpc_uploadfile_payload, write_wordpress_payloads)
 
 
 def _wp_create_post_k8s(host, port, title, content):
@@ -1102,13 +1171,14 @@ def seed_wordpress_k8s(host, port, count, results_dir):
         else:
             print(f"   WARNING: seed post '{title}' failed, continuing")
     print(f"   Seeded {len(seed_ids)}/{count} posts")
+    # --wp-request loginedit only: subscribers u0..u199 (same admin app-password
+    # auth, no XDN header); no-op for editpost/upload
+    seed_wordpress_users(host, port, None)
 
-    # Write XML-RPC payloads file
+    # Write XML-RPC payloads file: wp.editPost on the seeded posts (default) or
+    # wp.uploadFile lines with --wp-request upload (pb_app_configs.WP_REQUEST)
     payloads_file = results_dir / "xmlrpc_payloads.txt"
-    with open(payloads_file, "w") as fh:
-        for pid in seed_ids:
-            fh.write(_xmlrpc_editpost_payload(pid) + "\n")
-    print(f"   Done: {len(seed_ids)} payloads written to {payloads_file}")
+    write_wordpress_payloads(payloads_file, seed_ids)
     return payloads_file
 
 
@@ -1320,6 +1390,10 @@ def _build_load_cmd(app_name, url, rate, output_file, duration_sec, results_dir)
         else:
             payloads_path = str(results_dir / "payloads.txt")
         cmd += ["-payloads-file", payloads_path]
+        if app_name == "wordpress":
+            # loginedit: form Content-Type (overrides text/xml) + test cookie
+            # + -urls-file; [] for editpost/upload
+            cmd += wp_loginedit_go_args(payloads_path)
 
     if wl.get("uses_urls_file"):
         urls_path = str(results_dir / "reservation_urls.txt")
@@ -1383,6 +1457,21 @@ def parse_args():
                    help=f"Measurement duration per rate point in seconds (default: {LOAD_DURATION_SEC})")
     p.add_argument("--warmup-duration", type=int, default=WARMUP_DURATION_SEC,
                    help=f"Warmup duration per rate point in seconds (default: {WARMUP_DURATION_SEC})")
+    p.add_argument("--warmup-rate", type=int, default=None,
+                   help="Warmup rate in req/s (default: the app's warmup_rate in APP_CONFIGS)")
+    p.add_argument("--storage-class", default="openebs-3-replica",
+                   help="StorageClass for the app PVC (e.g. openebs-hostpath for an "
+                        "unreplicated local-volume control run)")
+    p.add_argument("--disk", default=None,
+                   help="Mayastor pool block device, same path on all workers (WIPED); "
+                        "default: auto-detect the NVMe. Required on nodes without NVMe, "
+                        "e.g. xl170: --disk /dev/emulab/sec2-openebs "
+                        "(eval/prep_xl170_storage.sh) or a free partition like /dev/sda4")
+    p.add_argument("--unset-app-env", action="append", default=[], metavar="NAME",
+                   help="drop NAME from the app container's env in OPENEBS_APP_CONFIGS "
+                        "(repeatable), e.g. --unset-app-env DISABLE_WAL_CHECKPOINT to run "
+                        "bookcatalog with the same env as the CRIU/XDN runners")
+    add_wp_request_args(p)  # --wp-request {editpost,upload}, --upload-px, --upload-count
     return p.parse_args()
 
 
@@ -1390,6 +1479,13 @@ if __name__ == "__main__":
     args = parse_args()
     app_name = args.app
     cfg = OPENEBS_APP_CONFIGS[app_name]
+    if args.disk:
+        OPENEBS_DISK = args.disk
+    STORAGE_CLASS = args.storage_class
+    print(f"   app PVC StorageClass: {STORAGE_CLASS}")
+    for _name in args.unset_app_env:
+        if cfg["app"].get("env", {}).pop(_name, None) is not None:
+            print(f"   (--unset-app-env) dropped {_name} from {cfg['app']['name']} env")
     app_label = cfg["app"]["name"]
 
     # Timestamped results directory
@@ -1448,7 +1544,7 @@ if __name__ == "__main__":
     if args.skip_disk_prep:
         print("\n[Phase 2] Skipping disk prep (--skip-disk-prep)")
     else:
-        print("\n[Phase 2] Prepping NVMe disks for OpenEBS ...")
+        print(f"\n[Phase 2] Prepping {OPENEBS_DISK or 'NVMe'} disks for OpenEBS ...")
         prep_disks()
 
     # Phase 3 -- OpenEBS Mayastor
@@ -1465,6 +1561,11 @@ if __name__ == "__main__":
         rates = BOTTLENECK_RATES
     load_duration = args.duration
     warmup_duration = args.warmup_duration
+    if app_name == "wordpress":
+        _wr = (args.warmup_rate if args.warmup_rate is not None
+               else APP_CONFIGS["wordpress"].get("warmup_rate", 1500))
+        apply_wp_request_args(args, wp_upload_count_for(
+            max(rates), load_duration, warmup_duration, _wr))
 
     app_host = WORKER_NODES[0]
     wl = APP_CONFIGS.get(app_name, {}).get("workload", {})
@@ -1536,7 +1637,8 @@ if __name__ == "__main__":
         print(f"   URL      : {app_url}")
         print(f"   Duration : {load_duration}s per rate (warmup {warmup_duration}s)")
 
-        warmup_rate = APP_CONFIGS.get(app_name, {}).get("warmup_rate", 1500)
+        warmup_rate = (args.warmup_rate if args.warmup_rate is not None
+                       else APP_CONFIGS.get(app_name, {}).get("warmup_rate", 1500))
         threshold = APP_CONFIGS.get(app_name, {}).get("avg_latency_threshold_ms",
                                                        AVG_LATENCY_THRESHOLD_MS)
 

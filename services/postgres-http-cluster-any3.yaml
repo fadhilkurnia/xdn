@@ -1,0 +1,36 @@
+# PostgreSQL streaming replication (fixed primary = replica-0, two hot standbys
+# s1 = replica-1, s2 = replica-2) behind the uniform HTTP KV shim, as an XDN
+# cluster-mode pod. Acknowledgment mode of this spec: any3,
+# synchronous, three of the standbys (launch with --num-replicas 5): synchronous_standby_names = 'ANY 3 (s1, .., s4)', synchronous_commit=on; expected commit quorum 4 of 5.
+# The expected k is an experimental expectation only; nothing here tells the
+# inference about it. The frontend (services/postgres-http) talks ONLY to the
+# co-located member: a standby's frontend refuses writes (409) and serves
+# stale-tolerant reads unless the request asks for X-Consistency: strong.
+#
+# Build first:  docker build -t xdn-postgres-cluster:test services/postgres-cluster/
+#               docker build -t xdn-postgres-http:test services/postgres-http/
+# Launch:       xdn cluster launch pgkv -f services/postgres-http-cluster-any3.yaml
+mode: cluster
+peer_port: 5432               # replication and client connections share it
+num_replicas: 3
+stop_grace_seconds: 20        # fast shutdown (SIGINT) completes in well under this
+state: postgres:/var/lib/postgresql/data/
+components:
+  - postgres:
+      image: xdn-postgres-cluster:test
+      stateful: true
+      expose: 5432
+      environments:
+        - XDN_PG_SYNC_MODE: "any3"
+        - POSTGRES_USER: xdn
+        - POSTGRES_PASSWORD: xdnpass123
+        - POSTGRES_DB: bw
+  - frontend:
+      image: xdn-postgres-http:test
+      port: 8080
+      entry: true
+      environments:
+        - POSTGRES_USER: xdn
+        - POSTGRES_PASSWORD: xdnpass123
+        - POSTGRES_DB: bw
+        - XDN_PG_STANDBY_READS: stale

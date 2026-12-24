@@ -1,0 +1,25 @@
+# etcd as an XDN cluster-mode service with its gRPC-gateway endpoints classified.
+# The gateway takes every request as POST, which XDN's default matchers count as a
+# read-modify-write: the frontend's latency window and the demand profiler would then
+# see etcd's serializable local reads as writes, and the delay probe infers k = 0
+# ("writes do not wait for peers"). These matchers tell XDN which endpoints read.
+# Launch: xdn cluster launch etcdkv -f services/etcd-cluster-sec5.yaml --num-replicas 5
+mode: cluster
+image: xdn-etcd-cluster:test
+port: 2379
+peer_port: 2380
+state: /etcd-data/
+num_replicas: 5
+requests:
+  - path_prefix: "/v3/kv/range"
+    methods: "POST"
+    behavior: read_only
+  - path_prefix: "/v3/maintenance/status"
+    methods: "POST"
+    behavior: read_only
+  - path_prefix: "/v3/kv/put"
+    methods: "POST"
+    behavior: write_only
+  - path_prefix: "/v3/kv/deleterange"
+    methods: "POST"
+    behavior: write_only

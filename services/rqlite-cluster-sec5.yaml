@@ -1,0 +1,20 @@
+# rqlite as an XDN cluster-mode service with its HTTP API classified: /db/query (reads,
+# issued as POST by the Section 5 client) and /db/execute (writes). Without the matchers
+# XDN counts the POSTed queries as writes (see etcd-cluster-sec5.yaml).
+# Launch: xdn cluster launch rqlitekv -f services/rqlite-cluster-sec5.yaml --num-replicas 5
+mode: cluster
+image: xdn-rqlite-cluster:test
+port: 4001
+peer_port: 4002
+state: /rqlite-data/
+num_replicas: 5
+requests:
+  - path_prefix: "/db/query"
+    methods: "GET,POST"
+    behavior: read_only
+  - path_prefix: "/status"
+    methods: "GET"
+    behavior: read_only
+  - path_prefix: "/db/execute"
+    methods: "POST"
+    behavior: write_only

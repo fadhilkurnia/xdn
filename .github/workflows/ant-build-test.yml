@@ -138,6 +138,7 @@ jobs:
           - XdnClusterLaunchTest
           - XdnClusterBandwidthTest
           - XdnWordPressClusterTest
+          - XdnClusterRelocationTest
 
     steps:
     - uses: actions/checkout@v5

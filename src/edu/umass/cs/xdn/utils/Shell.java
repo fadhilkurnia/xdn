@@ -146,10 +146,27 @@ public class Shell {
 
       Process process = pb.start();
 
+      // Drain stderr on its own thread: reading stdout to EOF first deadlocks with a child that
+      // fills the 64 KB stderr pipe before closing stdout (docker logs of a member whose process
+      // logs to stderr, e.g. etcd under load, hung the relocation handoff for minutes).
+      final byte[][] errBytes = new byte[1][];
+      Thread errDrain =
+          new Thread(
+              () -> {
+                try {
+                  errBytes[0] = process.getErrorStream().readAllBytes();
+                } catch (IOException e) {
+                  errBytes[0] = new byte[0];
+                }
+              },
+              "shell-stderr-drain");
+      errDrain.setDaemon(true);
+      errDrain.start();
       String stdout =
           new String(process.getInputStream().readAllBytes(), StandardCharsets.ISO_8859_1);
+      errDrain.join();
       String stderr =
-          new String(process.getErrorStream().readAllBytes(), StandardCharsets.ISO_8859_1);
+          new String(errBytes[0] == null ? new byte[0] : errBytes[0], StandardCharsets.ISO_8859_1);
 
       int exitCode = process.waitFor();
 

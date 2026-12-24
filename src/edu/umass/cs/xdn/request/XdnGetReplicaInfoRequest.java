@@ -35,6 +35,7 @@ public class XdnGetReplicaInfoRequest extends XdnRequest implements ClientReques
   JSONObject bandwidth; // per-peer traffic edges for profiled cluster services
   JSONObject latency; // recent read/write latencies for cluster services
   String clusterReplica; // this node's member name (replica-N) for cluster services
+  Long clusterServingForMs; // ms this node's member has served locally; null while not serving
   long latencyWindowMs = DEFAULT_LATENCY_WINDOW_MS; // request-side: how far back latency looks
 
   public static final long DEFAULT_LATENCY_WINDOW_MS = 10_000;
@@ -118,6 +119,11 @@ public class XdnGetReplicaInfoRequest extends XdnRequest implements ClientReques
 
   public void setClusterReplica(String clusterReplica) {
     this.clusterReplica = clusterReplica;
+  }
+
+  /** Negative means the member is not serving locally (joiner mid-handoff, departed node). */
+  public void setClusterServingForMs(long clusterServingForMs) {
+    this.clusterServingForMs = clusterServingForMs < 0 ? null : clusterServingForMs;
   }
 
   public void setLatency(JSONObject latency) {
@@ -230,6 +236,9 @@ public class XdnGetReplicaInfoRequest extends XdnRequest implements ClientReques
       }
       if (this.clusterReplica != null) {
         json.put("clusterReplica", this.clusterReplica);
+      }
+      if (this.clusterServingForMs != null) {
+        json.put("clusterServingForMs", this.clusterServingForMs);
       }
       if (this.latency != null) {
         json.put("latency", this.latency);

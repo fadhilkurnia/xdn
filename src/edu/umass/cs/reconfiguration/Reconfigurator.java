@@ -476,11 +476,15 @@ public class Reconfigurator<NodeIDType> implements
                     this.shouldReconfigure2(report.getServiceName());
             String placementMetadata = newActives != null ? newActives.placementMetadata() : null;
 
-            // coordinate and commit reconfiguration intent
+            // coordinate and commit reconfiguration intent. The profile is consulted once:
+            // a second call (the legacy shouldReconfigure path) could miss the profile's
+            // short decision cache when the decision itself took seconds (e.g. the
+            // coordinator inference fetched replica-info over HTTP) and then hit the
+            // profile's cooldown, so the decision just logged was never enacted.
             this.initiateReconfiguration(
                     /*name=*/report.getServiceName(),
                     /*reconfigurationRecord=*/record,
-                    /*newActives=*/shouldReconfigure(report.getServiceName()),
+                    /*newActives=*/newActives != null ? newActives.nodeIds() : null,
                     /*sender=*/null,
                     /*receiver=*/null,
                     /*forwarder*/null,

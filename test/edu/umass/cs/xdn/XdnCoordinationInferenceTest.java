@@ -186,7 +186,7 @@ public class XdnCoordinationInferenceTest {
     this.quorum = 1; // asynchronous replication: nothing waits
     JSONObject async = infer(new JSONObject());
     assertEquals(1, async.getInt("quorum"), async.toString());
-    assertEquals(2, async.getJSONArray("rounds").length()); // baseline, all-peers
+    assertEquals(3, async.getJSONArray("rounds").length()); // baseline, all-peers, recheck
     assertFalse(async.has("flipPoint"));
   }
 

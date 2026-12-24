@@ -158,40 +158,6 @@ skips `papers/`, `lib/`, eval outputs and build caches (~400 MB per host).
 
 ## Architecture
 
-### Languages
-- **Java**: Core platform — GigaPaxos consensus, replication protocols, reconfiguration, XDN service management
-- **Go**: CLI tool (`xdn-cli/`) using Cobra; DNS server (`xdn-dns/`) built on CoreDNS — each is a separate Go module
-- **Rust/C++**: Filesystem layer (`xdn-fs/`) for state differential recording via FUSE
-- **Python**: Top-level `eval/` (experiment harness, k6 load drivers, plot/analysis scripts) and `xdn-bw-trace/` (bpftrace-based bandwidth tracer + plotters). Note this is distinct from the Java `eval/` *subpackage* under `src/edu/umass/cs/xdn/eval/`.
-
-### Key Java Packages (`src/edu/umass/cs/`)
-- `gigapaxos/` — Paxos consensus protocol implementation
-- `reconfiguration/` — Control plane, replica management; entry point: `ReconfigurableNode.java`
-- `xdn/` — Core XDN logic (see subpackages and key classes below)
-- `nio/` — NIO networking framework
-- `protocoltask/` — Protocol task orchestration framework used by coordinators
-- `primarybackup/`, `chainreplication/`, `causal/`, `eventual/`, `sequential/`, `pram/`, `clientcentric/`, `txn/` — Replication/consistency protocol variants (each maps to a `ConsistencyModel`)
-
-### XDN Package Substructure (`src/edu/umass/cs/xdn/`)
-- `docker/` — Container management (`DockerComposeManager`)
-- `recorder/` — State diff strategies (`AbstractStateDiffRecorder` and four implementations)
-- `request/` — HTTP request parsing (`XdnRequestParser`, `XdnHttpRequest`, `XdnHttpRequestBatch`) and internal request types (`XdnGetReplicaInfoRequest`, `XdnStopRequest`, `XDNHttpForwardRequest`, `XDNStatediffApplyRequest`)
-- `service/` — Service metadata (`ServiceProperty`, `ServiceComponent`, `ConsistencyModel`, `DeploymentMode`, `ServiceInstance`, `RequestMatcher`)
-- `cluster/` — Self-clustering ("StatefulSet-style") services: `StatefulClusterReplicaCoordinator`, `ClusterTopology`, `ClusterTopologyAware`, `SwarmOverlayManager` (see "Cluster-mode services" below)
-- `utils/` — Shell execution helpers, hosts file editing
-- `interfaces/behavior/` — Request behavior abstractions (commutative, key-commutative, etc.)
-- `proto/` — Protocol buffer classes
-- `eval/` — Evaluation and experiment utilities
-- `experiment/` — Experiment harness code and ad-hoc clients (e.g. `XdnBookCatalogAppClient`)
-
-### Top-level XDN helpers (in `src/edu/umass/cs/xdn/`)
-- `XdnServiceProperties` — service-property helpers and defaults consumed elsewhere
-- `XdnHttpRequestBatcher` — batches HTTP requests at the AR frontend when batching is enabled
-- `XdnHttpForwarderClient` — Netty-based HTTP client that forwards parsed requests to the containerized service (per-origin pool, max 8 connections)
-- `XdnGeoDemandProfiler`, `XdnReplicaPlacementProfile` — geo-demand tracking and replica placement policies
-- `XdnServiceInitialStateValidator`, `XdnServiceNumReplicasExtractor` — launch-time validators/extractors
-- `HttpDebugProxy`, `HttpDebugWaitProxy`, `HttpDebugIndirectProxy` — diagnostic HTTP proxies used in debugging/tests
-
 ### Key Classes and Request Flow
 
 **Core XDN classes:**
@@ -237,203 +203,12 @@ eventual, pram, and client-centric variants.
 Each maps to a coordinator in the corresponding protocol package.
 
 ### Cluster-mode services (`xdn cluster launch`)
-A second deployment shape alongside the regular blackbox-replicated services:
-the container handles its own coordination/consensus, and XDN only provides
-placement, stable identity, peer-discovery networking, and request routing.
-Analogous to a Kubernetes StatefulSet. Selected via `"mode":"cluster"` in the
-`xdn:init:<JSON>` initial state (`DeploymentMode.CLUSTER`).
-
-**Coordinator.** `StatefulClusterReplicaCoordinator` (in
-`edu.umass.cs.xdn.cluster`) is a **pass-through** coordinator —
-`coordinateRequest` just calls `app.execute` on the local replica's container.
-No Paxos, no broadcast. Selected as the very first branch in
-`XdnReplicaCoordinator.inferCoordinatorByProperties` (before any
-determinism/consistency checks, since both are meaningless for cluster mode).
-
-**Identity.** Replicas get deterministic ordinals 0..N-1 by sorting the
-`Set<NodeIDType> nodes` lexicographically. The coordinator pushes a
-`ClusterTopology` (ordinal, size, phase) to `XdnGigapaxosApp` via the
-`ClusterTopologyAware` interface before `restore()`. Each container joins a
-swarm-wide overlay (`xdn-cluster-<svc>`) under the alias
-`replica-<ordinal>`, so peers find each other clusterwide by name through
-Docker's embedded DNS (the container's `--hostname` is its container name —
-see "Dual-homed networking" for why the alias must stay out of
-`/etc/hosts`).
-
-**Dual-homed networking.** Cluster containers are **created on the default
-bridge** (entry port `--publish`ed there), the overlay is attached via
-`docker network connect --alias replica-<ordinal>` **before** `docker start`
-(create → connect → start, so both networks exist from the process's first
-instruction). Rationale: Docker Desktop (macOS) cannot route published ports
-of a container attached only to an overlay — and it programs (and, on the
-heal path, re-programs) the forward against the *create-time* network, so
-bridge must come first — while the overlay carries cross-host peer traffic
-via embedded DNS. The container's `--hostname` is deliberately the
-**container name, not the replica alias**: Docker maps the hostname in
-`/etc/hosts` to the create-time network's IP, and a `replica-N` hosts entry
-would shadow the overlay alias for the container's *own* lookups. Services
-that bind the address their own name resolves to (MySQL Group Replication's
-XCom `group_replication_local_address`) must see the overlay IP that peers
-dial; with the hostname decoupled, `replica-N` resolves through embedded DNS
-to the overlay IP from everywhere. On Linux both paths worked
-pre-dual-homing; dual-homing makes macOS local dev work too.
-
-After start, the AR gates on the entry port actually answering (any bytes or
-an orderly close) before registering the service — a TCP accept is not
-enough, because Docker Desktop's port forwarder accepts on a published port
-even when nothing is bound inside, and a request forwarded into such a
-half-open port hangs the serial batch pipeline. **On macOS only**, if the
-port stays dead for 30s the AR restarts the container (then sidecars) once
-to re-program the forward — a known Docker Desktop flake where a freshly
-published port never gets wired. On Linux the AR waits the same total 60s
-budget in one stretch and never restarts: a dead port there just means a
-slow boot, and restarting a self-clustering member mid-formation is
-destructive (a restarted MySQL GR joiner never re-joins — the cause of the
-"GR never reached 3 ONLINE (last seen: 1)" CI failures on slow runners —
-and a memory-mode corfu member loses its bootstrapped layout). Two further Docker Desktop
-gotchas encoded in `startClusterContainer`: the bind-mount source dir is
-pre-created with Java NIO before `docker create` (the daemon caches a failed
-bind-source lookup, so a later mkdir cannot heal it — only a fresh path
-lookup or daemon restart can), and `docker create` validates bind sources
-eagerly while Linux dockerd would auto-create them as root (breaking
-`--user`).
-
-**Env contract** injected into every container of the pod (the cluster
-member AND all sidecars — entry frontends need the topology too, e.g. to
-route writes to the chain head or name the local Erlang node):
-`XDN_CLUSTER_ORDINAL`, `XDN_CLUSTER_SIZE`, `XDN_CLUSTER_SELF`,
-`XDN_CLUSTER_PEERS`, `XDN_CLUSTER_PEER_PORT`, `XDN_CLUSTER_PHASE`
-(`bootstrap` at epoch 0; `join` reserved for the not-yet-wired
-reconfiguration path). A sidecar's declared env loses to the contract on
-key collision.
-
-**Single-image vs. multi-component.** A cluster service can be one image
-(e.g. etcd alone) or multiple components in a pod-style group (e.g.
-bookcatalog frontend + a local rqlite sidecar per replica). For multi-
-component, the **stateful** component is the cluster member (attached to the
-overlay); the other components are **sidecars** started with `--network=
-container:<cluster-member-name>` so they share its network namespace and
-reach the cluster member at `127.0.0.1:<peer-port>`. The entry component's
-port gets published to the host on the cluster member's `docker run` so
-XDN's HTTP frontend can route to whichever sidecar is the entry.
-
-**Docker Swarm overlay is required.** `bin/xdnd dist-init` now bootstraps a
-swarm across all configured XDN hosts (all nodes join as managers).
-`SwarmOverlayManager.ensureOverlay()` creates `xdn-cluster-<svc>` on-demand
-(`-d overlay --attachable`); the call is idempotent and races between ARs
-are treated as success.
-
-**Statediff is bypassed** for cluster services — they handle their own
-replication, so XDN-side state-tar capture is a no-op and FUSE/rsync are
-skipped.
-
-**Bandwidth profiling** (`XdnBandwidthProfiler`, on by default via
-`XDN_CLUSTER_BW_TRACER_ENABLED`): each cluster member gets a tiny probe
-sidecar (`services/bw-probe/`, image `fadhilkurnia/xdn-bw-probe`) in its
-network namespace; the AR polls kernel TCP byte counters through it
-(`docker exec <probe> ss -tinH`) and folds per-connection deltas into
-directed per-peer edges, classified by peer address alone: overlay-alias IPs
-(resolved via embedded DNS `getent hosts replica-N`) are coordination
-traffic, loopback is intra-pod and skipped, everything else aggregates as
-`client`. Snapshots ride the replica-info endpoint as a `bandwidth` JSON
-section. All failures degrade gracefully (missing probe image just logs a
-warning and disables profiling). Tests: `XdnBwProbeParserTest` (unit),
-`XdnClusterBandwidthTest` (integration).
-
-**Reference images** under `services/`:
-- `services/etcd-cluster/` — single-image cluster (etcd), entrypoint maps
-  `XDN_CLUSTER_*` → etcd's `--initial-cluster`, `--initial-cluster-state`, etc.
-- `services/rqlite-cluster/` — single-image cluster (rqlite), same pattern.
-- `services/mysql-cluster/` — self-clustering MySQL via Group Replication;
-  the entrypoint maps `XDN_CLUSTER_*` onto GR (server_id, group seeds, bootstrap
-  on ordinal 0). Unlike etcd/rqlite, MySQL has no one-flag clustering, so the
-  entrypoint clears init GTIDs and wires the recovery channel itself.
-- `services/bookcatalog-rqlite-cluster.yaml` — multi-component spec:
-  `bookcatalog` (entry, talks to `127.0.0.1:4001`) + `rqlite` (stateful,
-  cluster member on the overlay).
-- `services/wordpress-mysql-cluster.yaml` — multi-component spec exercising the
-  sidecar-netns path: `wordpress` (entry) + `mysql` (stateful GR member). Covered
-  by `XdnWordPressClusterTest`.
-- `services/redis-chain/` — Redis sub-replica chaining: ordinal N>0 is a
-  `--replicaof` of ordinal N-1, giving a relay PATH topology (byte-identical
-  store-and-forward, no head↔tail edge) as the chain coordination pattern.
-- `services/cassandra-cluster/` — leaderless Dynamo-style quorum; the
-  entrypoint resolves the overlay IP from the replica-N alias for the
-  listen/broadcast address, with replica-0 as the gossip seed.
-- `services/antidote-cluster/` — CRDT store (causal+): each replica is an
-  independent antidote DC; writes commit locally and replicate asynchronously
-  over ZeroMQ pub/sub (no ack traffic at all). DC linking is a post-start
-  step driven through `xdnlink.escript` over raw distributed Erlang — the
-  release's nodetool reads the unsubstituted `vm.args` (the boot script
-  honors the `NODE_NAME` env but never rewrites the file) and so cannot find
-  the node. Image gotchas encoded in the Dockerfile: the release tree is
-  made world-writable (XDN starts cluster containers under a non-root
-  `--user`, and the relx script writes vm.args/sys.config at boot), and the
-  release runs `-sname` mode, forcing dotless `antidote@replica-N` names.
-- `services/mongo-cluster/` — MongoDB replica set (secondaries PULL the
-  oplog; acks return as `replSetUpdatePosition`); ordinal 0 initiates `rs0`
-  with replica-N member addresses. The primary can migrate after formation —
-  load drivers must find the current primary first.
-- `services/corfu-cluster/` — CorfuDB in memory mode: chain replication, but
-  CLIENT-driven (the client library writes each log unit in chain order), so
-  replica↔replica traffic is management-plane only while data fans out from
-  the client. Bootstrap = `corfu_bootstrap_cluster` with
-  `layout.json.template`; `corfu_load.clj` is the measurement load driver
-  (run through `ShellMain run-script` from a non-member overlay container).
-
-**Uniform HTTP KV shims** (`services/*-http/` + `services/*-http-cluster.yaml`
-pod specs): every non-HTTP reference service gets a thin entry frontend with
-the same surface — `GET /` health, `PUT /kv/{k}` write, `GET /kv/{k}` read —
-so ALL measurement traffic enters through XDN's HTTP proxy. Rationale:
-coordination inference needs request boundaries; a raw binary-protocol pipe
-has none, so coordinated vs uncoordinated demand cannot be attributed
-per-request. The shims are deliberately DUMB — pure protocol translation to
-the CO-LOCATED member at 127.0.0.1, zero topology awareness — because any
-shim-side routing/discovery would put coordination behavior in XDN-side
-code and contaminate the blackbox signal. Consequences per backend:
-`cassandra-http` (Go) and `antidote-http` (escript gen_tcp HTTP loop — the
-antidote release ships no inets — rpc to the local DC over raw dist) are
-naturally local-serving; `mysql-http` (Go) requires the member in GR
-MULTI-PRIMARY mode (`XDN_MYSQL_MULTI_PRIMARY=1` in the pod spec — a
-service-side config, secondaries in single-primary mode reject writes and
-mysqld never forwards); `redis-http` (Go) surfaces `-READONLY` on non-head
-replicas (redis sub-replicas never forward writes — writes only succeed at
-replica-0's frontend); `mongo-http` (Go, directConnection) surfaces
-NotWritablePrimary on secondaries (mongod pushes routing to clients by
-design — writes only succeed at the current primary's frontend);
-`corfu-http` (Java, compiled against the corfu image's shaded jars) is the
-irreducible case — corfu's replication logic lives IN the client library,
-so the shim embeds the corfu client seeded with the local member and its
-fan-out IS the protocol's shape. Cluster formation belongs to the members,
-not the shims: antidote self-links its DCs (ordinal 0,
-`xdnselflink.escript`) and corfu self-bootstraps its chain layout (ordinal
-0, member entrypoint) — both retry in the background until formation.
-Measurement clients probe which frontend accepts writes (the same
-discovery native clients perform). Launch e.g.
-`xdn cluster launch mysqlkv -f services/mysql-gr-http-cluster.yaml`.
-
-**Reconfiguration is deferred** (Component 6 in the design plan). The
-`xdn:final:` cluster path in `XdnGigapaxosApp.createServiceInstance` throws
-`UnsupportedOperationException`; cluster placements are effectively pinned
-at epoch 0. The design intent is that image-specific add/remove-replica
-hooks ship in the per-service YAML (e.g. `etcdctl member add` commands),
-*not* as Java adapter classes — see the deleted-but-documented adapter
-scaffolding history in commits `37b23c4f` → `79c90ace`.
-
-**Launch-time image check.** The CREATE validator
-(`XdnServiceInitialStateValidator`) runs on the **Reconfigurator host** and
-checks `docker image inspect` there first — a locally built image (e.g.
-`xdn-etcd-cluster:test`) must exist on the RC host too, not just the ARs, or
-the launch 409s with "Unknown container image".
-
-**Helper script.** `bin/xdn-cluster-up.sh` brings up XDN across the
-configured CloudLab hosts (1 RC + 3 ARs by default) and optionally launches
-a demo cluster service:
-```bash
-bin/xdn-cluster-up.sh                  # just start XDN
-bin/xdn-cluster-up.sh --launch-etcd
-bin/xdn-cluster-up.sh --launch-bookcat
-```
+A second deployment shape alongside regular blackbox-replicated services: the
+container handles its own coordination, and XDN provides placement, stable
+identity, peer-discovery networking, and request routing (Kubernetes
+StatefulSet-like). Selected via `"mode":"cluster"` in `xdn:init:<JSON>`.
+Full design notes, including the Docker Desktop gotchas and the relocation
+handoff protocol: `src/edu/umass/cs/xdn/cluster/CLAUDE.md`.
 
 ### Node Geolocation
 Each node's `(lat, lon)` can be set in the gigapaxos properties file (see
@@ -451,33 +226,8 @@ replicas closer to where load is actually coming from. The geo-demand
 end-to-end pipeline is exercised by `eval/geo_demand_smoke.py` (driven by
 the `geo-demand-smoke.yml` CI job).
 
-### `xdn-cli` subcommands (`xdn-cli/cmd/`)
-Cobra-based CLI. Top-level verbs include `launch`, `status`, `check`, and two command groups: `service` and `cluster`.
-- `launch` — deploy a regular blackbox-replicated service. Flags: `--image`, `--state`, `--deterministic`, `--consistency`, `--num-replicas`, `--min-replicas`, `--max-replicas`, `--env`, `--port`, `--methods`, `-f file.yaml`.
-- `service` — `info`, `destroy`, `move` (relocate; drives synchronous paxos leader change), `leader` (inspect/set the paxos leader).
-- `cluster launch` — deploy a self-clustering service (`mode:cluster`). Flag-based for single-image (`--image --port --peer-port --state --num-replicas --env`) or `-f spec.yaml` for multi-component clusters. See "Cluster-mode services" above.
-
-Mutating subcommands prompt for yes/no confirmation on stdin. The shared CREATE-request HTTP plumbing lives in `sendCreateRequest()` in `launch.go` and is reused by `cluster.go`.
-
 ### XDN-internal URL params
 URL query parameters prefixed with `_xdn` (e.g. `_xdnsvc`) are consumed at the XDN/proxy layer and must be stripped from the request URI before it is forwarded to the containerized service. `_xdnsvc` provides the service name directly as a URL param and is used as a developer-experience alternative to setting the `XDN:` header.
-
-### Bandwidth/Latency Tracing (`xdn-bw-trace/`)
-Per-service inter-replica + client⇄replica TCP bandwidth tracer built on bpftrace, with companion plotting scripts. `inter_replica_bw.bt` attaches kprobes on `tcp_sendmsg`/`tcp_cleanup_rbuf` and aggregates bytes by `(pid, local_port, peer_ip, peer_port)`. `trace_bw.py` discovers cluster topology from the RC HTTP API, drives a mixed read/write workload across replicas, and emits a CSV + `.meta.json` sidecar to `xdn-bw-trace/results/`. `plot_bw_graph.py` and `plot_lat_graph.py` render directed bandwidth graphs and analytic (Haversine + fiber-speed) latency graphs from the geolocation in `gigapaxos.properties`. Linux only; requires `bpftrace` ≥ 0.21 and `CAP_BPF` (run as root or passwordless sudo).
-
-### Configuration
-- `gigapaxos.properties` — Main deployment config
-- `conf/gigapaxos.xdn.local.properties` — Local development (1 RC + 3 AR on loopback)
-- `conf/gigapaxos.xdn.local.geodemand.properties` — Local cluster with geo-located ARs; used by the geo-demand smoke CI to exercise demand-driven replica reconfiguration
-- `conf/gigapaxos.cloudlab.properties` — CloudLab cluster deployment
-- `conf/gigapaxos.xdn.cloudlab.local.{10,13}nodes.properties` — Multi-node CloudLab variants
-- `conf/gigapaxos.xdn.3way.properties`, `conf/gigapaxos.xdn.3way.cloudlab.properties` — 3-way replication variants (local + cloudlab)
-- `conf/gigapaxos.xdn.tpcc-java-pb.cloudlab.properties`, `conf/gigapaxos.xdn.wordpress-pb.cloudlab.properties` — App-specific primary-backup eval configs
-- `conf/gigapaxos.xdnlat.template.properties` — Template showing the `(lat, lon)` syntax for node geolocation
-- `conf/gigapaxos.xdn.cluster-launch.cloudlab.properties` — 4-host CloudLab config used by `bin/xdn-cluster-up.sh` (1 RC + 3 ARs, numeric node IDs)
-- `testing.properties` — Test configuration (nodes, load, batch settings)
-
-Key config properties: `APPLICATION`, `REPLICA_COORDINATOR_CLASS`, `XDN_PB_STATEDIFF_RECORDER_TYPE`, `HTTP_AR_FRONTEND_BATCH_ENABLED`, `NIO_MAX_PAYLOAD_SIZE` (default 128MB).
 
 ### Cluster Orchestration (`bin/xdnd`)
 For multi-machine/CloudLab deployments, `bin/xdnd` drives remote setup and lifecycle over SSH: `xdnd init-driver` on the driver machine, then `xdnd dist-init -config=... -ssh-key=... -username=...` to initialize remotes, and `xdnd start-all ...` to start xdn instances fleet-wide. `xdnd dist-init-observability` is the optional observability bootstrap.
@@ -490,13 +240,18 @@ For the cluster-launch demo specifically, `bin/xdn-cluster-up.sh` is a thinner h
 - **Numeric GigaPaxos node IDs.** Configs use `reconfigurator.0=…`, `active.1=…`, `active.2=…`, `active.3=…` — *not* `RC0`/`AR0`/etc. String IDs cause `RequestPacket` to fall back to JSON-encoded packets (~2× wire bytes for Paxos-class protocols). The legacy assertion `requestPacket.getEntryReplica() > 0` at `PaxosInstanceStateMachine.java:1791` is **relaxed to `>= 0`** in this branch because node 0 (the reconfigurator under our numeric scheme) is a legitimate entry replica — see commit `64f00890`.
 
 ## CI Workflows (`.github/workflows/`)
-- **ant-build-test.yml**: Parallelized XDN test suite on push/PR to master/main. Two job groups: (1) **unit-tests** — JDK-only (no Docker/FUSE/rsync), runs `ant xdn-regular-unit-tests` plus the Xdn*Test classes that don't drive `XdnTestCluster` (`XdnHttpRequestTest`, `XdnHttpRequestBatchTest`, `XdnGeoDemandProfilerTest`). (2) **xdn-integration** — matrix with one entry per `XdnTestCluster`-using class (`XdnEventualConsistencyBatchingTest`, `XdnGetReplicaInfoTest`, `XdnMultiServiceTest`, `XdnPerReplicaRequestTest`, `XdnSetCoordinatorNodeTest`, `XdnTaggedImageLaunchTest`), each on its own runner with full Docker/FUSE/rsync setup. Per-runner isolation is mandatory because `XdnTestCluster.java:44-49` hardcodes loopback ports (RC :3000, AR :2000-2002, proxy :2300-2302) and `/tmp/{gigapaxos,xdn}` — two clusters can't coexist on one host.
-- **gigapaxos-correctness.yml**: Parallel matrix of four GigaPaxos correctness tests — `RequestPacketTest`, `E2ELatencyAwareRedirectorTest`, `ant test` (TESTReconfigurationClient end-to-end), and `TESTPaxosMain` (single-JVM multi-node Paxos with `assertRSMInvariant` enabled on every request). JDK-only, no Docker/FUSE/rsync — each job finishes in under a minute and they run concurrently.
-- **fuselog-tests.yml**: layered fuselog correctness suite (L1 GoogleTest unit, L3 differential, L4 concurrent disjoint/overlap, L5 SQLite + Docker DB matrix). Path-filtered — runs only when `xdn-fs/**`, `bin/build_xdn_fuselog.sh`, or the workflow itself changes. Each job builds fuselog independently; an `all-fuselog-tests` aggregator gates branch protection.
-- **xdn-cli-ci.yml**: gofmt check + CLI binary build on changes to `xdn-cli/`
-- **google-java-format.yml**: Formatting check on XDN Java file changes
-- **geo-demand-smoke.yml**: End-to-end smoke test for demand-driven replica reconfiguration — boots a local cluster from `conf/gigapaxos.xdn.local.geodemand.properties`, drives biased traffic via `eval/geo_demand_smoke.py`, and asserts the active set advances past `epoch=0` and contains the expected us-east-1 nodes (including leader)
-- **test-report.yml**: JUnit test-result reporter (currently disabled — `if: false` — gated on the XDN test workflow)
+See `.github/workflows/` for the job definitions. One non-obvious constraint:
+the XDN integration tests run one class per runner because
+`XdnTestCluster.java` hardcodes loopback ports (RC :3000, AR :2000-2002,
+proxy :2300-2302) and `/tmp/{gigapaxos,xdn}`, so two clusters cannot coexist
+on one host.
+
+## Host tuning (latency experiments)
+`bin/xdn-host-tune.sh` keeps replica hosts out of deep C-states (holds
+`/dev/cpu_dma_latency` at 0, performance governor); without it, idle wake-ups at
+thread hand-offs add ~0.5 ms per request on CloudLab xl170. `gpServer.sh start`
+and `xdn-cluster-up.sh` call it on every node (opt out: `XDN_HOST_TUNE=0`);
+`gpServer.sh stop|forceclear` reverts it. See `eval/README.md`.
 
 ## Conventions
 - Java code follows Google Java Style (enforced by formatter)

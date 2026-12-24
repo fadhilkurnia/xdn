@@ -1,9 +1,33 @@
 """
 run_load_pb_criu_app.py — Consolidated CRIU checkpoint/restore baseline benchmark.
 
-Runs a stateful app on AR0 with BaselineCriuReplica.java as a batching HTTP
-proxy. CRIU checkpoints the designated container after each batch and rsyncs
-to replica nodes.
+Runs a stateful app on AR0 with BaselineCriuReplica.java as an HTTP proxy in
+front of the service; CRIU checkpoints the designated container's memory.
+Two modes (--mode):
+
+  batch    (default, the original baseline) batches of <=8 requests (25 ms
+           flush); after each batch an incremental `criu pre-dump` into /dev/shm
+           and, with -Dcriu.incremental.sync=true in CRIU_EXTRA_JAVA_OPTS, an
+           rsync over a new ssh connection to a majority; with
+           -Dcriu.output.commit=true the responses wait for both.
+  nilicon  NiLiCon/Remus-style (-Dcriu.mode=nilicon): requests execute
+           immediately; every --epoch-ms (default 30) the epoch's incremental
+           pre-dump (--track-mem, brief freeze) streams its pages to a CRIU
+           page-server on each backup (pre-spawned, one per checkpoint), the
+           small non-page images go over a persistent TCP link to
+           CriuNiliconBackup on each backup, and the epoch's responses are
+           released once 1 of the 2 backups ACKed both (in epoch order; the next
+           epoch executes meanwhile). No ssh/rsync per checkpoint. This script
+           starts/stops CriuNiliconBackup (+ its page-servers) on the backups,
+           which need criu installed (sudo ./eval/init_criu.sh on each) and this
+           repo's jar at the same path. Per-checkpoint / per-request timing CSVs
+           and a JSON summary of the measurement phase are copied to the results
+           dir (nilicon_ckpt_rate<N>.csv, nilicon_req_rate<N>.csv,
+           nilicon_summary_rate<N>.json).
+
+In both modes only the checkpointed container's memory is replicated (MySQL
+for WordPress); files it writes to disk (the MySQL datadir) are NOT copied to
+the backups, which favors this baseline.
 
 Supported apps:
   - wordpress: Two containers (MySQL + Apache). CRIU checkpoints MySQL only.
@@ -12,9 +36,14 @@ Supported apps:
 Run from the eval/ directory:
     python3 run_load_pb_criu_app.py --app wordpress [--rates 1,100,200] [--duration 60]
     python3 run_load_pb_criu_app.py --app bookcatalog [--rates 1,100,200]
+    # WordPress media upload (XML-RPC wp.uploadFile of a tiny JPEG) instead of wp.editPost:
+    python3 run_load_pb_criu_app.py --app wordpress --wp-request upload [--upload-px 32]
+    # NiLiCon-style epochs + page-server streaming:
+    python3 run_load_pb_criu_app.py --app wordpress --mode nilicon [--epoch-ms 30] --rates 5
 
 Outputs go to eval/results/load_pb_<app>_criu_<timestamp>/:
     rate<N>.txt  — go-client output per rate point
+    nilicon_*    — (--mode nilicon) proxy-side timing, see above
 """
 
 import argparse
@@ -42,7 +71,12 @@ from pb_app_configs import (
     disable_wp_cron,
     check_rest_api,
     _wp_create_post,
-    _xmlrpc_editpost_payload,
+    add_wp_request_args,
+    apply_wp_request_args,
+    wp_upload_count_for,
+    write_wordpress_payloads,
+    seed_wordpress_users,
+    wp_loginedit_go_args,
     ADMIN_PASSWORD,
     ADMIN_USER,
     ADMIN_EMAIL,
@@ -60,6 +94,13 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 JARS_DIR = Path(__file__).resolve().parent.parent / "jars"
 CRIU_CLASSPATH = f"{JARS_DIR}/gigapaxos-1.0.10.jar:{JARS_DIR}/nio-1.2.1.jar"
 CRIU_MAIN_CLASS = "edu.umass.cs.xdn.eval.BaselineCriuReplica"
+NILICON_BACKUP_CLASS = "edu.umass.cs.xdn.eval.CriuNiliconBackup"
+NILICON_CTRL_PORT = 2391          # CriuNiliconBackup control port on the backups
+NILICON_BACKUP_DIR = "/dev/shm/criu-nl"            # page-server images on the backups
+NILICON_PRIMARY_DIR = "/dev/shm/criu-nl-primary"   # local (non-page) images on AR0
+NILICON_STATS_DIR = "/tmp/criu_nilicon"            # timing CSVs on AR0
+NILICON_BACKUP_LOG = "/tmp/criu_nilicon_backup.log"
+VALID_MODES = ("batch", "nilicon")
 
 # ── Per-app CRIU configuration ───────────────────────────────────────────────
 
@@ -141,14 +182,80 @@ def teardown_all():
                  check=False)
             _ssh(host,
                  "sudo pkill -f BaselineCriuReplica 2>/dev/null || true; "
-                 "sudo rm -rf /dev/shm/chk /dev/shm/criu-inc 2>/dev/null || true",
+                 "sudo pkill -f '[c]riu pre-dump' 2>/dev/null || true; "
+                 "sudo rm -rf /dev/shm/chk /dev/shm/criu-inc "
+                 f"{NILICON_PRIMARY_DIR} {NILICON_STATS_DIR} 2>/dev/null || true",
                  check=False)
+        else:
+            _ssh(host, nilicon_backup_kill_cmd(), check=False)
         print(f"   Teardown complete on {host}")
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         futs = [pool.submit(teardown_node, h) for h in all_hosts]
         for f in futs:
             f.result()
+
+
+def nilicon_backup_kill_cmd():
+    """Shell snippet: stop CriuNiliconBackup + its page-servers, drop their images."""
+    # [C]/[c]: the pattern must not match this ssh shell's own command line
+    return ("sudo pkill -f '[C]riuNiliconBackup' 2>/dev/null || true; "
+            "sudo pkill -f '[c]riu page-server' 2>/dev/null || true; "
+            f"sudo rm -rf {NILICON_BACKUP_DIR} 2>/dev/null || true")
+
+
+def start_nilicon_backups():
+    """Start CriuNiliconBackup (root) on every backup and wait for its control port."""
+    for host in REPLICA_HOSTS:
+        r = _ssh(host, "sudo criu --version", check=False, capture=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"criu not available on backup {host} (run "
+                               "sudo ./eval/init_criu.sh there): "
+                               f"{(r.stdout or '') + (r.stderr or '')}")
+        print(f"   [{host}] {r.stdout.strip().splitlines()[0] if r.stdout else 'criu ?'}")
+        _ssh(host, nilicon_backup_kill_cmd(), check=False)
+        _ssh(host,
+             f"nohup sudo java -Dcriu.nilicon.dir={NILICON_BACKUP_DIR} "
+             f"-Dcriu.nilicon.ctrl.port={NILICON_CTRL_PORT} "
+             f"-cp {CRIU_CLASSPATH} {NILICON_BACKUP_CLASS} "
+             f"> {NILICON_BACKUP_LOG} 2>&1 &")
+    for host in REPLICA_HOSTS:
+        if not wait_for_port(host, NILICON_CTRL_PORT, timeout_sec=30):
+            r = _ssh(host, f"tail -30 {NILICON_BACKUP_LOG}", check=False, capture=True)
+            raise RuntimeError(f"CriuNiliconBackup on {host} did not start:\n{r.stdout}")
+        print(f"   CriuNiliconBackup ready on {host}:{NILICON_CTRL_PORT}")
+
+
+def nilicon_phase(name):
+    """Start a new stats phase in the proxy (files ckpt_<name>.csv / req_<name>.csv)."""
+    import requests as req
+    try:
+        r = req.get(f"http://{PRIMARY_HOST}:{CRIU_LISTEN_PORT}/_criu/phase",
+                    params={"name": name}, timeout=5)
+        print(f"   [nilicon] phase -> {r.text.strip()}")
+    except Exception as e:
+        print(f"   WARNING: cannot set nilicon phase {name}: {e}")
+
+
+def collect_nilicon_stats(phase, results_dir, rate):
+    """Save the proxy's summary JSON and per-checkpoint/per-request CSVs of `phase`."""
+    import requests as req
+    try:
+        r = req.get(f"http://{PRIMARY_HOST}:{CRIU_LISTEN_PORT}/_criu/summary", timeout=5)
+        (results_dir / f"nilicon_summary_rate{rate}.json").write_text(r.text)
+        print(f"   [nilicon] summary: {r.text.strip()}")
+    except Exception as e:
+        print(f"   WARNING: cannot fetch nilicon summary: {e}")
+    for kind in ("ckpt", "req"):
+        r = _ssh(PRIMARY_HOST, f"sudo cat {NILICON_STATS_DIR}/{kind}_{phase}.csv",
+                 check=False, capture=True)
+        if r.returncode == 0:
+            (results_dir / f"nilicon_{kind}_rate{rate}.csv").write_text(r.stdout)
+        else:
+            print(f"   WARNING: no {NILICON_STATS_DIR}/{kind}_{phase}.csv on {PRIMARY_HOST}")
+    for host in REPLICA_HOSTS:
+        r = _ssh(host, f"tail -100 {NILICON_BACKUP_LOG}", check=False, capture=True)
+        (results_dir / f"nilicon_backup_{host}_rate{rate}.log").write_text(r.stdout or "")
 
 
 # ── Container setup ───────────────────────────────────────────────────────────
@@ -243,8 +350,8 @@ def start_containers(app_name):
 # ── CRIU proxy ────────────────────────────────────────────────────────────────
 
 
-def start_criu_proxy(app_name):
-    """Start BaselineCriuReplica on PRIMARY_HOST.
+def start_criu_proxy(app_name, mode="batch", epoch_ms=30):
+    """Start BaselineCriuReplica on PRIMARY_HOST (mode batch or nilicon).
 
     Determines the checkpoint container and forward port from CRIU_APP_CONFIGS.
     """
@@ -262,10 +369,23 @@ def start_criu_proxy(app_name):
     else:
         app_container = checkpoint_container
 
-    print(f"   Starting CRIU proxy (incremental=true, checkpoint={checkpoint_container}) ...")
+    print(f"   Starting CRIU proxy (mode={mode}, incremental=true, "
+          f"checkpoint={checkpoint_container}) ...")
+    mode_opts = (f"-Dcriu.mode=nilicon -Dcriu.epoch.ms={epoch_ms} "
+                 f"-Dcriu.nilicon.ctrl.port={NILICON_CTRL_PORT} "
+                 f"-Dcriu.nilicon.local.dir={NILICON_PRIMARY_DIR} "
+                 f"-Dcriu.nilicon.stats.dir={NILICON_STATS_DIR} "
+                 if mode == "nilicon" else "")
     replicas = " ".join(REPLICA_HOSTS)
+    # Optional extra -D flags for BaselineCriuReplica (e.g. "-Dcriu.incremental=false");
+    # empty by default so the stock behavior is unchanged.
+    extra_java_opts = os.environ.get("CRIU_EXTRA_JAVA_OPTS", "").strip()
+    if extra_java_opts:
+        print(f"   Extra CRIU JVM opts: {extra_java_opts}")
     java_cmd = (
         f"nohup sudo java "
+        f"{extra_java_opts + ' ' if extra_java_opts else ''}"
+        f"{mode_opts}"
         f"-Djdk.httpclient.allowRestrictedHeaders=content-length,connection,host "
         f"-Dcriu.incremental=true "
         f"-Dcriu.checkpoint.container={checkpoint_container} "
@@ -279,7 +399,8 @@ def start_criu_proxy(app_name):
     )
     _ssh(PRIMARY_HOST, java_cmd)
     print(f"   Waiting for CRIU proxy port {PRIMARY_HOST}:{CRIU_LISTEN_PORT} ...")
-    if not wait_for_port(PRIMARY_HOST, CRIU_LISTEN_PORT, timeout_sec=60):
+    # nilicon: the proxy binds only after the initial full pre-dump reached the backups
+    if not wait_for_port(PRIMARY_HOST, CRIU_LISTEN_PORT, timeout_sec=120):
         print("ERROR: CRIU proxy did not start in time.")
         result = _ssh(PRIMARY_HOST, "tail -50 /tmp/criu_proxy.log", check=False, capture=True)
         print(f"   CRIU log:\n{result.stdout}")
@@ -338,14 +459,14 @@ def _setup_wordpress(results_dir):
             print(f"   WARNING: Seed post {i} failed")
         if i % 50 == 0:
             print(f"     Seeded {i}/{seed_count}")
+    # --wp-request loginedit only: subscribers u0..u199 (no-op otherwise)
+    seed_wordpress_users(PRIMARY_HOST, CRIU_APP_CONFIGS["wordpress"]["criu_forward_port"],
+                         "wordpress_criu")
 
-    # Generate payloads file for wp.editPost
+    # Generate payloads file: wp.editPost on post ids 1..seed_count (default), or
+    # wp.uploadFile lines with --wp-request upload (pb_app_configs.WP_REQUEST)
     payloads_file = results_dir / "payloads.txt"
-    payloads_file.parent.mkdir(parents=True, exist_ok=True)
-    with open(payloads_file, "w") as f:
-        for post_id in range(1, seed_count + 1):
-            f.write(_xmlrpc_editpost_payload(post_id) + "\n")
-    print(f"   Generated {seed_count} XML-RPC payloads -> {payloads_file}")
+    write_wordpress_payloads(payloads_file, list(range(1, seed_count + 1)))
     return payloads_file
 
 
@@ -401,6 +522,7 @@ def _build_go_cmd(app_name, url, duration_sec, rate, payloads_file=None):
         ]
         if payloads_file:
             cmd += ["-payloads-file", str(payloads_file)]
+            cmd += wp_loginedit_go_args(payloads_file)  # [] unless loginedit
         cmd += [url, "placeholder", str(duration_sec), str(rate)]
     elif app_name == "bookcatalog":
         cmd = [
@@ -475,6 +597,12 @@ def parse_args():
                    help="Comma-separated offered rates (default: BOTTLENECK_RATES)")
     p.add_argument("--duration", type=int, default=LOAD_DURATION_SEC,
                    help=f"Load duration in seconds (default: {LOAD_DURATION_SEC})")
+    p.add_argument("--mode", choices=VALID_MODES, default="batch",
+                   help="batch (default: per-batch pre-dump [+ rsync]) or nilicon "
+                        "(epochs + output commit, page-server streaming)")
+    p.add_argument("--epoch-ms", type=int, default=30,
+                   help="nilicon epoch length in ms (-Dcriu.epoch.ms, default 30)")
+    add_wp_request_args(p)  # --wp-request {editpost,upload}, --upload-px, --upload-count
     return p.parse_args()
 
 
@@ -491,6 +619,10 @@ if __name__ == "__main__":
     else:
         rates = BOTTLENECK_RATES
 
+    if app_name == "wordpress":
+        apply_wp_request_args(args, wp_upload_count_for(
+            max(rates), args.duration, WARMUP_DURATION_SEC))
+
     criu_cfg = CRIU_APP_CONFIGS[app_name]
     checkpoint_container = next(c["name"] for c in criu_cfg["containers"] if c["checkpoint"])
 
@@ -506,6 +638,8 @@ if __name__ == "__main__":
         chk = " (checkpoint)" if c["checkpoint"] else ""
         print(f"  Container        : {c['name']} [{c['image']}] port={c['port']}{chk}")
     print(f"  CRIU checkpoint  : {checkpoint_container} (incremental)")
+    print(f"  CRIU mode        : {args.mode}"
+          + (f" (epoch {args.epoch_ms} ms)" if args.mode == "nilicon" else ""))
     print(f"  CRIU forward     : port {criu_cfg['criu_forward_port']}")
     print(f"  Rates            : {rates} req/s")
     print(f"  Duration         : {args.duration}s per rate (warmup {WARMUP_DURATION_SEC}s)")
@@ -531,9 +665,12 @@ if __name__ == "__main__":
             print(f"\n  [Step 2] Starting {app_name} containers ...")
             start_containers(app_name)
 
-            # Step 3 — Start CRIU proxy
+            # Step 3 — Start CRIU proxy (nilicon: backup agents first)
+            if args.mode == "nilicon":
+                print("\n  [Step 3a] Starting CriuNiliconBackup on the backups ...")
+                start_nilicon_backups()
             print("\n  [Step 3] Starting CRIU proxy ...")
-            start_criu_proxy(app_name)
+            start_criu_proxy(app_name, args.mode, args.epoch_ms)
 
             # Step 4 — Setup + seed
             print(f"\n  [Step 4] Setting up and seeding {app_name} ...")
@@ -552,6 +689,8 @@ if __name__ == "__main__":
                     continue
 
             # Step 5 — Warmup
+            if args.mode == "nilicon":
+                nilicon_phase(f"warmup_rate{rate}")
             print(f"\n  [Step 5] Warming up at {rate} req/s for {WARMUP_DURATION_SEC}s ...")
             wm = warmup_rate_point(app_name, rate, RESULTS_DIR, payloads_file)
             if wm["throughput_rps"] < 0.1 * rate:
@@ -565,7 +704,12 @@ if __name__ == "__main__":
 
             # Step 6 — Measure
             print(f"\n  [Step 6] Measuring at {rate} req/s for {args.duration}s ...")
+            if args.mode == "nilicon":
+                nilicon_phase(f"rate{rate}")
             m = run_load_point(app_name, rate, RESULTS_DIR, payloads_file)
+            if args.mode == "nilicon":
+                time.sleep(1)  # let the last epochs commit
+                collect_nilicon_stats(f"rate{rate}", RESULTS_DIR, rate)
             row = {"rate_rps": rate, **m}
             results.append(row)
             print(
