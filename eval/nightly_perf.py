@@ -30,6 +30,9 @@ FUSELOG statediff recorder with its working tree on /dev/shm):
     per-stage latency breakdown of the request flow. Recorded for diagnosis,
     never gated: the instrumentation itself adds overhead.
 
+Every pass also records what machine it ran on and how fast that machine was at
+that moment (eval/runner_info.py), to put absolute numbers in context.
+
 The measured tree's own fuselog/fuselog-apply binaries (bin/) are installed to
 /usr/local/bin at the start of the pass, so changes under xdn-fs/ are A/B'd
 like everything else.
@@ -52,6 +55,8 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+import runner_info
+
 RC_PORT = 3000
 AR_HTTP_PORTS = [2300, 2301, 2302]
 ENTRY_HOST, ENTRY_PORT = "127.0.0.1", 2300
@@ -63,6 +68,8 @@ ENTRY_URL = f"http://{ENTRY_HOST}:{ENTRY_PORT}{ENTRY_PATH}"
 # /dev/shm keeps its snapshot/diff/apply I/O off the runner's disk.
 FUSELOG_BASE_DIR = "/dev/shm/xdn-perf/fuselog/"
 PBM_SAMPLES_LOG = "/tmp/pbm_samples.log"
+ERROR_OUTPUT_CHARS = 1500  # tail of a failed command kept in the result
+CLUSTER_LOG_CHARS = 20000  # tail of the cluster log kept in the raw artifact
 INSTRUMENTATION_JVM_ARGS = ["-DXDN_TIMING_HEADERS=true", "-DPB_SAMPLE_LATENCY=true"]
 
 # Capacity (max-throughput) config for primary-backup. The default execute mode
@@ -126,9 +133,16 @@ def log(msg: str):
 
 def run(cmd: str, cwd=None, check=True, timeout=600) -> subprocess.CompletedProcess:
     log(f"$ {cmd}")
-    return subprocess.run(
-        cmd, shell=True, cwd=cwd, check=check, timeout=timeout,
+    proc = subprocess.run(
+        cmd, shell=True, cwd=cwd, check=False, timeout=timeout,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if check and proc.returncode != 0:
+        # CalledProcessError's message omits the output, which is the only part
+        # that says WHY; keep its tail so the published record explains itself.
+        output = (proc.stdout or "").strip()[-ERROR_OUTPUT_CHARS:]
+        raise RuntimeError(f"Command '{cmd}' returned non-zero exit status "
+                           f"{proc.returncode}. Output:\n{output or '(none)'}")
+    return proc
 
 
 def wait_ports(ports, timeout_s=120):
@@ -194,6 +208,7 @@ class Cluster:
         self.config.write_text(CONFIG_TEXT)
         self.gp = repo / "bin" / "gpServer.sh"
         self.xdn = repo / "bin" / "xdn"
+        self.logfile = repo / "nightly_perf_cluster.log"
 
     def clean(self):
         subprocess.run(
@@ -212,7 +227,7 @@ class Cluster:
 
     def start(self, jvm_args=()):
         log(f"starting cluster from {self.repo} jvm_args={list(jvm_args)}")
-        logfile = self.repo / "nightly_perf_cluster.log"
+        logfile = self.logfile
         extra = " ".join(jvm_args)
         with open(logfile, "w") as fh:
             subprocess.run(
@@ -228,6 +243,12 @@ class Cluster:
             f" --deterministic={'true' if deterministic else 'false'} --env ENABLE_WAL=true")
         run(cmd, cwd=self.repo, timeout=240)
         wait_service_ready(name)
+
+    def log_tail(self) -> str:
+        try:
+            return self.logfile.read_text(errors="replace")[-CLUSTER_LOG_CHARS:]
+        except OSError:
+            return ""
 
     def destroy(self, name: str):
         subprocess.run(
@@ -431,7 +452,11 @@ def measure_max_tput(gen: LoadGen, service: str, hint, slo_ms: float, step_s: in
 
 
 def calibration_probe() -> dict:
-    """Cheap runner-speed fingerprint, recorded alongside every measurement."""
+    """Runner-speed fingerprint, taken before every pass.
+
+    fsync_avg_ms and cpu_loops_per_500ms predate the sysbench/fio scores and are
+    kept unchanged so older records stay comparable. cpu_loops_per_500ms counts
+    interpreter iterations, so it also moves with the Python version."""
     with tempfile.NamedTemporaryFile(dir="/tmp", delete=True) as fh:
         start = time.perf_counter()
         for _ in range(100):
@@ -443,7 +468,8 @@ def calibration_probe() -> dict:
     acc = 0
     while time.perf_counter() - start < 0.5:
         acc += 1
-    return {"fsync_avg_ms": round(fsync_ms, 3), "cpu_loops_per_500ms": acc}
+    return {"fsync_avg_ms": round(fsync_ms, 3), "cpu_loops_per_500ms": acc,
+            **runner_info.calibrate()}
 
 
 # ── measurement phases ───────────────────────────────────────────────────────
@@ -479,6 +505,7 @@ def quiet_phase(cluster: Cluster, gen: LoadGen, args, hints: dict) -> dict:
             except Exception as exc:  # a service failing must not kill the whole pass
                 log(f"WARNING: measuring {name} failed: {exc}")
                 svc["error"] = str(exc)
+                svc["cluster_log_tail"] = cluster.log_tail()
             finally:
                 cluster.destroy(name)
             services[name] = svc
@@ -557,8 +584,10 @@ def main():
         "label": args.label,
         "sha": sha,
         "timestamp": datetime.now(timezone.utc).isoformat(),
+        "runner": runner_info.collect_runner_info([image for _, image, _ in SERVICES]),
         "calibration": calibration_probe(),
     }
+    steal = runner_info.StealMeter()
 
     cluster = Cluster(repo)
     gen = LoadGen(repo)
@@ -567,6 +596,8 @@ def main():
         flows = instrumented_phase(cluster, args)
         for name, flow in flows.items():
             result["services"].setdefault(name, {})["instrumented"] = flow
+
+    result["calibration"]["cpu_steal_pct"] = steal.percent()
 
     if args.tput_hint_file:
         Path(args.tput_hint_file).write_text(

@@ -4,8 +4,12 @@
 # interleaved A/B: the job measures the BASELINE commit (last recorded run on
 # the perf-results branch) and HEAD alternately on the SAME runner, and only the
 # relative head/base deltas are judged (eval/nightly_perf_check.py). Absolute
-# numbers are recorded for the trend page (https://xdn.cs.umass.edu/perf/) but
+# numbers are recorded for https://xdn.cs.umass.edu/performance/ but
 # are not comparable night-to-night.
+#
+# The Ubuntu version is pinned: ubuntu-latest changes OS underneath the series,
+# which looks like a performance change. Each record also carries the runner's
+# hardware, software and calibration scores (eval/runner_info.py).
 #
 # Change gating: skipped when main HEAD was already measured, or when nothing
 # perf-relevant (src/, lib/, bin/gpServer.sh, bin/gpEnv.sh, xdn-cli/, xdn-fs/)
@@ -30,6 +34,7 @@ on:
     paths:
       - "eval/nightly_perf.py"
       - "eval/nightly_perf_check.py"
+      - "eval/runner_info.py"
       - ".github/workflows/nightly-perf.yml"
 
 permissions:
@@ -45,7 +50,7 @@ env:
 
 jobs:
   gate:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       run_mode: ${{ steps.decide.outputs.run_mode }} # skip | bootstrap | compare
       base_sha: ${{ steps.decide.outputs.base_sha }}
@@ -107,7 +112,7 @@ jobs:
   measure:
     needs: gate
     if: needs.gate.outputs.run_mode != 'skip'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
       - name: Checkout head
@@ -161,6 +166,9 @@ jobs:
           sudo modprobe fuse
           sudo sed -i 's/#user_allow_other/user_allow_other/g' /etc/fuse.conf
           grep user_allow_other /etc/fuse.conf
+
+      - name: Install calibration tools
+        run: sudo apt-get install -y sysbench fio
 
       - name: Pre-pull service images
         run: |
@@ -226,7 +234,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           cat ../results/record.json >> perf.jsonl
-          python3 -c "import json; records = [json.loads(l) for l in open('perf.jsonl') if l.strip()]; json.dump(records, open('perf.json', 'w'), indent=1)"
+          python3 -c "import json; records = [json.loads(l) for l in open('perf.jsonl') if l.strip()]; open('perf.json', 'w').write('[\\n' + ',\\n'.join(map(json.dumps, records)) + '\\n]\\n')"
           git add perf.jsonl perf.json
           git commit -m "perf: record ${{ needs.gate.outputs.head_sha }}"
           git push origin "$PERF_BRANCH"
