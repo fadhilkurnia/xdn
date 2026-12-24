@@ -1540,6 +1540,8 @@ static unsigned long long stats_loss_count(
  * list matches the running kernel can be loaded, so the other is disabled
  * here. The running kernel's BTF is the authority on which applies.
  *
+ * The same goes for do_filp_open(), which Linux 7.0 renamed to do_file_open().
+ *
  * iomap_file_buffered_write() is absent from kernels built without iomap, which
  * cannot mount XFS either, so its program is disabled there.
  */
@@ -1569,6 +1571,17 @@ static int select_kernel_programs(struct statediff_vfs_bpf *skel)
 				ret = btf__type_by_id(btf, ret->type);
 			returns_ptr = ret && btf_is_ptr(ret);
 		}
+	}
+	// Linux 7.0 renamed do_filp_open() to do_file_open().
+	if (btf__find_by_name_kind(btf, "do_filp_open", BTF_KIND_FUNC) < 0) {
+		bpf_program__set_autoload(skel->progs.handle_do_filp_open_entry,
+					  false);
+		bpf_program__set_autoload(skel->progs.handle_do_filp_open, false);
+	}
+	if (btf__find_by_name_kind(btf, "do_file_open", BTF_KIND_FUNC) < 0) {
+		bpf_program__set_autoload(skel->progs.handle_do_file_open_entry,
+					  false);
+		bpf_program__set_autoload(skel->progs.handle_do_file_open, false);
 	}
 	if (btf__find_by_name_kind(btf, "iomap_file_buffered_write",
 				   BTF_KIND_FUNC) < 0)
@@ -1991,6 +2004,7 @@ int main(int argc, char **argv)
 	if (!lock_order) {
 		struct bpf_program *hooks[] = {
 			skel->progs.handle_do_filp_open_entry,
+			skel->progs.handle_do_file_open_entry,
 			skel->progs.handle_d_instantiate_new_ret,
 			skel->progs.handle_d_instantiate_ret,
 			skel->progs.handle_generic_perform_write_ret,

@@ -716,9 +716,7 @@ static __always_inline void emit_create(struct dentry *dentry,
  * name. Both functions also serve mkdir, symlink, link, and O_TMPFILE. Marking
  * the thread here limits the hooks to a regular file made by open(O_CREAT).
  */
-SEC("fentry/do_filp_open")
-int BPF_PROG(handle_do_filp_open_entry, int dfd, void *pathname,
-	     struct open_flags *op)
+static __always_inline int open_entry(struct open_flags *op)
 {
 	unsigned long long key = current_key();
 	unsigned char handled = 0;
@@ -733,6 +731,24 @@ int BPF_PROG(handle_do_filp_open_entry, int dfd, void *pathname,
 	 */
 	bpf_map_update_elem(&pending_open, &key, &handled, BPF_ANY);
 	return 0;
+}
+
+/*
+ * Linux 7.0 renamed do_filp_open() to do_file_open() with the same arguments.
+ * Both are hooked, and the loader keeps the one the running kernel has.
+ */
+SEC("fentry/do_filp_open")
+int BPF_PROG(handle_do_filp_open_entry, int dfd, void *pathname,
+	     struct open_flags *op)
+{
+	return open_entry(op);
+}
+
+SEC("fentry/do_file_open")
+int BPF_PROG(handle_do_file_open_entry, int dfd, void *pathname,
+	     struct open_flags *op)
+{
+	return open_entry(op);
 }
 
 static __always_inline int create_instantiated(struct dentry *dentry,
@@ -768,9 +784,7 @@ int BPF_PROG(handle_d_instantiate_ret, struct dentry *dentry,
 }
 
 // Sends the CREATE that no lock-held hook handled, after the lock is released.
-SEC("fexit/do_filp_open")
-int BPF_PROG(handle_do_filp_open, int dfd, void *pathname, void *op,
-	     struct file *file)
+static __always_inline int open_exit(struct file *file)
 {
 	unsigned long long key = current_key();
 	unsigned char *entry;
@@ -802,6 +816,20 @@ int BPF_PROG(handle_do_filp_open, int dfd, void *pathname, void *op,
 		return 0;
 	emit_create(dentry, BPF_CORE_READ(dentry, d_inode));
 	return 0;
+}
+
+SEC("fexit/do_filp_open")
+int BPF_PROG(handle_do_filp_open, int dfd, void *pathname, void *op,
+	     struct file *file)
+{
+	return open_exit(file);
+}
+
+SEC("fexit/do_file_open")
+int BPF_PROG(handle_do_file_open, int dfd, void *pathname, void *op,
+	     struct file *file)
+{
+	return open_exit(file);
 }
 
 SEC("fentry/vfs_mkdir")
@@ -842,7 +870,7 @@ static __always_inline int mkdir_ret_common(struct dentry *created, int ok)
  * vfs_mkdir() returned int until it was changed to return the created dentry.
  * An fexit program's argument list is matched against the target's BTF, so one
  * program can only load on one kernel generation. Both shapes are provided and
- * the loader enables whichever matches, in select_mkdir_program().
+ * the loader enables whichever matches, in select_kernel_programs().
  */
 SEC("fexit/vfs_mkdir")
 int BPF_PROG(handle_vfs_mkdir_ret, struct mnt_idmap *idmap, struct inode *dir,
@@ -851,12 +879,24 @@ int BPF_PROG(handle_vfs_mkdir_ret, struct mnt_idmap *idmap, struct inode *dir,
 	return mkdir_ret_common(dentry, ret >= 0);
 }
 
+/*
+ * Later kernels also added a fifth argument, so the return value is taken
+ * from bpf_get_func_ret() rather than from its position.
+ */
 SEC("fexit/vfs_mkdir")
 int BPF_PROG(handle_vfs_mkdir_ret_dentry, struct mnt_idmap *idmap,
-	     struct inode *dir, struct dentry *dentry, umode_t mode,
-	     struct dentry *ret)
+	     struct inode *dir, struct dentry *dentry)
 {
-	unsigned long dp = (unsigned long)ret;
+	__u64 rv = 0;
+	struct dentry *ret;
+	unsigned long dp;
+
+	if (bpf_get_func_ret(ctx, &rv) < 0) {
+		count_error(SD_VFS_ERROR_INTERNAL, 1);
+		rv = 0;
+	}
+	ret = (struct dentry *)rv;
+	dp = (unsigned long)rv;
 	// Failure is an ERR_PTR in the last page, as with do_filp_open().
 	int ok = dp != 0 && dp < (unsigned long)-4095L;
 
@@ -1791,12 +1831,23 @@ int BPF_PROG(handle_vfs_rmdir, struct mnt_idmap *idmap, struct inode *dir,
 	return save_child_op(&pending_rmdir, SD_VFS_OP_RMDIR, dir, dentry, 0);
 }
 
+/*
+ * vfs_rmdir() gained a delegated_inode argument in Linux 7.0, so the return
+ * value is taken from bpf_get_func_ret() rather than from its position.
+ */
 SEC("fexit/vfs_rmdir")
 int BPF_PROG(handle_vfs_rmdir_ret, struct mnt_idmap *idmap, struct inode *dir,
-	     struct dentry *dentry, int ret)
+	     struct dentry *dentry)
 {
 	struct statediff_vfs_pending *p;
 	unsigned long long key = current_key();
+	__u64 rv = 0;
+	int ret = -1;
+
+	if (bpf_get_func_ret(ctx, &rv) == 0)
+		ret = (int)rv;
+	else
+		count_error(SD_VFS_ERROR_INTERNAL, 1);
 
 	p = bpf_map_lookup_elem(&pending_rmdir, &key);
 	/*
@@ -1987,6 +2038,34 @@ struct folio___flags1 {
 } __attribute__((preserve_access_index));
 
 /*
+ * folio->flags is an unsigned long up to Linux 6.17. Linux 6.18 wrapped it in
+ * memdesc_flags_t, a struct with the same word in its member f. Naming the
+ * field directly would not compile against one of the two, and a binary built
+ * on one would not load on the other.
+ */
+struct memdesc_flags___word {
+	unsigned long f;
+};
+
+struct folio___memdesc {
+	struct memdesc_flags___word flags;
+} __attribute__((preserve_access_index));
+
+struct folio___word {
+	unsigned long flags;
+} __attribute__((preserve_access_index));
+
+static __always_inline unsigned long folio_flags(struct folio *folio)
+{
+	struct folio___memdesc *wrapped = (void *)folio;
+	struct folio___word *plain = (void *)folio;
+
+	if (bpf_core_field_exists(wrapped->flags))
+		return BPF_CORE_READ(wrapped, flags.f);
+	return BPF_CORE_READ(plain, flags);
+}
+
+/*
  * folio_size() in BPF. PG_head marks a multi-page large folio, whose extent is
  * held either as a page count or as an order in the low byte of _flags_1. An
  * order-0 folio is a single PAGE_SIZE page.
@@ -1995,7 +2074,7 @@ static __always_inline unsigned long long folio_size_bytes(struct folio *folio)
 {
 	struct folio___nrpages *by_count = (void *)folio;
 	struct folio___flags1 *by_order = (void *)folio;
-	unsigned long flags = BPF_CORE_READ(folio, flags);
+	unsigned long flags = folio_flags(folio);
 
 	if (!(flags & (1UL << PG_head)))
 		return 1ULL << PAGE_SHIFT;
