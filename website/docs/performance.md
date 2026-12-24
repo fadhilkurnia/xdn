@@ -32,7 +32,8 @@ to trust. Absolute values also move with the machine GitHub assigns that night.
       with the fuselog state-diff recorder on `/dev/shm`. SQLite is in WAL mode,
       and the primary-backup throughput settings are pinned.
     - **Latency by stage** comes from a separate instrumented run, which adds
-      some overhead of its own.
+      some overhead of its own. For Paxos, coordination is the time until the
+      response is ready minus the time spent executing.
     - **CPU score** counts Python loop iterations in half a second. It moves with
       the CPU and also with the Python version.
     - A regression is p50 above +15%, p99 above +25%, or throughput below −15%.

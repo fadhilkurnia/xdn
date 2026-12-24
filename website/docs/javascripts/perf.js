@@ -30,26 +30,6 @@
   const CATEGORICAL = ["#257de0", "#f47230", "#00b894"]; // more groups fold into "Other"
   const UNKNOWN = "#8a8f98";
 
-  // [label, group in the flow record, key, indent]
-  const STAGES = [
-    ["Client total", null, "client_p50_ms", 0],
-    ["Coordinate and execute", "stages_p50_ms", "callback", 0],
-    ["Execute", "stages_p50_ms", "exec", 1],
-    ["Container round trip", "stages_p50_ms", "container", 1],
-    ["Get connection", "stages_p50_ms", "acquire", 2],
-    ["Write request", "stages_p50_ms", "write", 2],
-    ["Service processing", "stages_p50_ms", "respwait", 2],
-    ["Forwarding proxy", "stages_p50_ms", "proxy", 1],
-    ["Copy request", "stages_p50_ms", "copyreq", 1],
-    ["Pipeline: queue wait", "pbm_p50_ms", "queue_wait", 0],
-    ["Pipeline: execute", "pbm_p50_ms", "exec", 0],
-    ["Pipeline: capture wait", "pbm_p50_ms", "capture_wait", 0],
-    ["Pipeline: capture state diff", "pbm_p50_ms", "capture", 0],
-    ["Pipeline: prepare proposal", "pbm_p50_ms", "propose_prep", 0],
-    ["Pipeline: Paxos commit", "pbm_p50_ms", "paxos", 0],
-    ["Pipeline: total", "pbm_p50_ms", "total", 0],
-  ];
-
   // [label, accessor(record)] -- shown for the selected night and its comparison
   const RUNNER_ROWS = [
     ["CPU model", r => r.runner?.cpu_model],
@@ -534,25 +514,91 @@
         h("span", null, "Hollow: step failed"))];
   }
 
+  // Lays one instrumented run out as a timeline, in ms from the first stage.
+  //
+  // The record holds each stage's median duration, not its start time, so the
+  // position comes from the order the request flow runs in: every stage starts
+  // where the one before it ends. Whatever the stages leave unexplained of the
+  // client's total goes last, because it cannot be split into before and after.
+  function timeline(protocol, flow) {
+    const stage = flow.stages_p50_ms || {}, pipeline = flow.pbm_p50_ms || {};
+    const forward = stage.proxy ?? stage.container;
+    const rows = [];
+    let clock = 0;
+    const add = (label, duration, options = {}) => {
+      if (duration == null) return;
+      const start = options.start ?? clock, ms = Math.max(0, duration);
+      rows.push({ label, start, ms, ...options });
+      if (!options.nested) clock = start + ms;
+    };
+    const execute = duration => {
+      if (duration == null) return;
+      const begin = clock;
+      add("Execute", duration, { group: true });
+      let inner = begin;
+      const nested = (label, ms) => {
+        if (ms == null) return;
+        add(label, ms, { start: inner, nested: true });
+        inner += ms;
+      };
+      nested("Copy request", stage.copyreq);
+      if (stage.respwait == null) nested("Container round trip", stage.container);
+      nested("Get connection", stage.acquire);
+      nested("Write request", stage.write);
+      nested("Service processing", stage.respwait);
+    };
+    add("Client total", flow.client_p50_ms, { start: 0, nested: true, group: true, total: true });
+    if (protocol === "paxos") {
+      if (stage.callback != null && forward != null) add("Paxos coordination", stage.callback - forward);
+      execute(forward);
+    } else {
+      add("Queue wait", pipeline.queue_wait);
+      execute(pipeline.exec ?? forward);
+      add("Capture wait", pipeline.capture_wait);
+      add("Capture state diff", pipeline.capture);
+      add("Prepare proposal", pipeline.propose_prep);
+      add("Paxos commit", pipeline.paxos);
+    }
+    if (flow.client_p50_ms != null) add("Other time", flow.client_p50_ms - clock, { rest: true });
+    return rows;
+  }
+
   function renderStages(night, other) {
     const series = [
       ["Baseline", "var(--base)", side(night, "base", state.protocol).flow],
       ["HEAD", "var(--head)", side(night, "head", state.protocol).flow],
       ...(other ? [[`HEAD, ${other.label}`, "var(--other)", side(other, "head", state.protocol).flow]] : []),
-    ].filter(([, , flow]) => flow);
-    const valueOf = (flow, group, key) => (group ? flow[group]?.[key] : flow[key]) ?? null;
-    const rows = STAGES.map(([label, group, key, indent]) =>
-      ({ label, indent, values: series.map(([, , flow]) => valueOf(flow, group, key)) })).filter(r => r.values.some(v => v != null));
-    if (!rows.length) return null;
-    const max = Math.max(...rows.flatMap(r => r.values));
-    return [h("h3", null, "Latency by stage (p50, µs)"),
-      h("div", { class: "legend" }, series.map(([label, color]) =>
-        h("span", null, s("svg", { viewBox: "0 0 14 14" }, s("rect", { x: 1, y: 3, width: 12, height: 8, rx: 2, fill: color })), label))),
-      rows.map(({ label, indent, values }) => h("div", { class: "stage" },
-        h("div", { style: `padding-left:${indent * 14}px` }, label),
-        h("div", null, values.map((v, i) => h("div", { class: "bar", title: series[i][0] },
-          v == null ? h("span", { class: "muted" }, "not recorded")
-            : [h("i", { style: `width:${(v / max * 82).toFixed(2)}%;background:${series[i][1]}` }), count(v * 1000)])))))];
+    ].filter(([, , flow]) => flow)
+      .map(([name, color, flow]) => ({ name, color, rows: timeline(state.protocol, flow) })).filter(entry => entry.rows.length);
+    if (!series.length) return null;
+    // Older nights lack the finer stages; the most detailed night sets the rows.
+    const longest = series.reduce((a, b) => (b.rows.length > a.rows.length ? b : a)).rows;
+    const labels = [...longest];
+    for (const { rows } of series) for (const row of rows)
+      if (!labels.some(l => l.label === row.label)) labels.splice(labels.findIndex(l => l.rest), 0, row);
+    const end = Math.max(...series.flatMap(({ rows }) => rows.map(r => r.start + r.ms)));
+    const at = ms => `${(ms / end * 100).toFixed(3)}%`;
+    const us = ms => count(ms * 1000);
+    const ticks = niceTicks(0, end * 1000, 4).map(t => t / 1000);
+    const bar = ({ name, color, rows }, label) => {
+      const row = rows.find(r => r.label === label);
+      if (!row) return h("div", { class: "bar muted" }, "not recorded");
+      return h("div", { class: "bar", title: `${name}, ${label}: ${us(row.ms)} µs, from ${us(row.start)} to ${us(row.start + row.ms)} µs` },
+        h("i", { class: row.rest ? "rest" : row.group ? "group" : null,
+          style: `margin-left:${at(row.start)};width:${at(row.ms)};--bar:${color}` }), us(row.ms));
+    };
+    return [h("h3", null, "Latency by stage, in the order a request runs through them (p50, µs)"),
+      h("div", { class: "legend" }, series.map(({ name, color }) =>
+        h("span", null, s("svg", { viewBox: "0 0 14 14" }, s("rect", { x: 1, y: 3, width: 12, height: 8, rx: 2, fill: color })), name)),
+        h("span", null, "Pale: contains other stages"), h("span", null, "Outlined: not attributed to a stage")),
+      h("div", { class: "waterfall" },
+        h("div", { class: "stage-axis", "aria-hidden": "true" }, h("div", null, ticks.map(t =>
+          h("span", { style: `left:${at(t)}` }, us(t))))),
+        labels.map(({ label, nested, total }) => h("div", { class: "stage" },
+          h("div", { style: nested && !total ? "padding-left:16px" : null }, label),
+          h("div", null, series.map(entry => bar(entry, label)))))),
+      h("p", { class: "muted" }, "Each bar starts where the previous stage ends, because the benchmark records how long each stage takes and not when it starts. ",
+        "Other time is the rest of the client total: the network, the HTTP frontend and hand-offs between stages. Part of it happens before the first stage.")];
   }
 
   // ── all nights ────────────────────────────────────────────────────────────

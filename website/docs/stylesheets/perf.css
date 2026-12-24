@@ -83,7 +83,15 @@
 #xdn-perf table.nights tr[aria-selected="true"] { box-shadow: inset 3px 0 0 var(--head); }
 #xdn-perf table.nights td:first-child { padding-left: 10px; }
 
-/* latency by stage */
-#xdn-perf .stage { display: grid; grid-template-columns: minmax(120px, 210px) 1fr; gap: 0 12px; padding: 4px 0; border-bottom: 1px solid var(--line); }
-#xdn-perf .bar { display: flex; align-items: center; gap: 8px; height: 15px; font-size: 12px; }
-#xdn-perf .bar i { height: 9px; border-radius: 0 3px 3px 0; min-width: 1px; }
+/* latency by stage: a waterfall, one bar per series in every row */
+#xdn-perf :is(.stage, .stage-axis) { display: grid; grid-template-columns: clamp(105px, 22%, 170px) 1fr; gap: 0 12px; }
+#xdn-perf :is(.stage, .stage-axis) > :last-child { margin-right: 48px; } /* room for the last value */
+#xdn-perf .stage { padding: 4px 0; border-bottom: 1px solid var(--line); }
+#xdn-perf .stage-axis { font-size: 12px; color: var(--ink-2); height: 20px; }
+#xdn-perf .stage-axis div { grid-column: 2; position: relative; }
+#xdn-perf .stage-axis span { position: absolute; transform: translateX(-50%); }
+#xdn-perf .stage-axis span:first-child { transform: none; }
+#xdn-perf .bar { display: flex; align-items: center; gap: 6px; height: 15px; font-size: 12px; white-space: nowrap; }
+#xdn-perf .bar i { box-sizing: border-box; flex: none; height: 9px; border-radius: 2px; min-width: 2px; background: var(--bar); }
+#xdn-perf .bar i.group { opacity: .4; }
+#xdn-perf .bar i.rest { background: none; border: 1.5px solid var(--bar); }
