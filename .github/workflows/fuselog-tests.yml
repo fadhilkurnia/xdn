@@ -87,6 +87,30 @@ jobs:
           if-no-files-found: ignore
 
   # ----------------------------------------------------------------------
+  # Capture cases: open(O_TRUNC), unlink + recreate, hard links, shared
+  # mmap and SQLite, harvested several times per run. Run against both C++
+  # recorders.
+  # ----------------------------------------------------------------------
+  capture-cases:
+    name: "🧪 capture cases"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: 📦 Install FUSE
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libfuse3-dev libzstd-dev fuse3
+          sudo modprobe fuse
+          sudo sed -i 's/#user_allow_other/user_allow_other/g' /etc/fuse.conf
+      - name: 🏗️ Build fuselog
+        run: ./bin/build_xdn_fuselog.sh cpp
+      - name: 🧪 Run test_capture_cases.py on fuselog
+        run: ./xdn-fs/test/test_capture_cases.py
+      - name: 🧪 Run test_capture_cases.py on fusenode
+        run: FUSELOG_BIN=$PWD/bin/fusenode ./xdn-fs/test/test_capture_cases.py
+
+  # ----------------------------------------------------------------------
   # L4 (disjoint): N threads on per-thread subtrees. Stresses the
   # lock-free Treiber-stack push_statediff path and fid_mutex.
   # ----------------------------------------------------------------------
@@ -295,6 +319,7 @@ jobs:
     needs:
       - unit-tests
       - differential
+      - capture-cases
       - concurrent-disjoint
       - concurrent-overlap
       - harvest-invariant

@@ -46,6 +46,24 @@ Artifacts are dumped to `/tmp/fuselog-fuzz-fail-<seed>/`:
 - `statediff.bin` — raw socket payload
 - `fuselog.log` — captured fuselog stdout/stderr
 
+## Capture cases (`test_capture_cases.py`)
+
+Fixed cases for changes that fuselog once missed: `open(O_TRUNC)`, a file
+deleted and recreated within one harvest, deleting one of several hard links,
+and stores through a shared `mmap`. Unlike the differential test, it harvests
+many times over the life of a file, as XDN does. Each case runs with the
+writeback cache off and on.
+
+```bash
+./xdn-fs/test/test_capture_cases.py
+./xdn-fs/test/test_capture_cases.py mmap    # only cases matching "mmap"
+FUSELOG_BIN=$PWD/bin/fusenode ./xdn-fs/test/test_capture_cases.py
+```
+
+A store through `mmap` is captured when the kernel writes the page back
+(`msync`, `munmap`, closing the last handle, or background writeback), not at
+the moment of the store.
+
 ## Layer 5: real-database integration (`fuzz_db.py`)
 
 A different oracle from the Layer 3/4 tests: instead of comparing the
