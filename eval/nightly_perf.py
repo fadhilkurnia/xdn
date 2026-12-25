@@ -404,9 +404,14 @@ def rate_passes(stats: dict, offered: int, slo_ms: float) -> bool:
     return achieved >= 0.93 * offered and avg <= slo_ms
 
 
+# First rung when no earlier round left a hint. Must be high enough for 10 rungs
+# to reach the saturation knee; a slower service descends from here.
+DEFAULT_START_RPS = 600
+
+
 def measure_max_tput(gen: LoadGen, service: str, hint, slo_ms: float, step_s: int) -> dict:
     ladder = []
-    rate = max(25, int(hint * 0.6)) if hint else 50
+    rate = max(25, int(hint * 0.6)) if hint else DEFAULT_START_RPS
     best = None
     first_bad = None
     for _ in range(10):
