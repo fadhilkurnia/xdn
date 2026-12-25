@@ -5,7 +5,8 @@
 
 ## Build
 
-Requires kernel BTF, Clang/LLVM with the BPF target, libelf, zlib, and git.
+Requires kernel BTF, Clang/LLVM with the BPF target, libelf, zlib,
+libzstd, and git.
 
 ```bash
 make
@@ -41,6 +42,31 @@ the changes it missed cannot be recovered.
 The byte `c` discards the pending mutations and is answered with length `0`. Use
 it when the backups get the current files some other way. Reading a batch with `g`
 and ignoring it is not enough, because later batches only hold what changed since.
+
+## Smaller batches
+
+- **Pruning.** Changes to a file are dropped if a later unlink in the same batch
+  removes its last name. If the batch also creates the file, nothing is left of
+  it. This keeps SQLite's rollback journals out of the batches. A rename or a
+  hard link ends the search, because older changes may be visible under the other
+  name. `--no-prune` turns it off.
+- **Coalescing.** A `WRITE` only holds the bytes that differ from what earlier
+  batches carried. The hooks do not see what a write replaces, so the capturer
+  keeps the content of recent writes in a cache of 64 MiB. The first write to a
+  page is sent in full. `--coalesce-cache BYTES` changes the size and `0` turns
+  it off.
+- **Compression.** `--compress` sends a batch as a zstd frame if that is smaller.
+  It is off by default. `statediff_apply_vfs` recognizes both forms.
+
+Average size of the batch after a SQLite transaction that updates one row of
+about 200 bytes (`journal_mode` as given, 200 transactions):
+
+| Flags                             | `delete` | `wal`    |
+|-----------------------------------|----------|----------|
+| `--no-prune --coalesce-cache 0`   | 17,352 B | 12,560 B |
+| `--coalesce-cache 0`              |  8,320 B | 12,560 B |
+| none                              |    353 B |  4,544 B |
+| `--compress`                      |    254 B |  4,217 B |
 
 ## What is captured
 

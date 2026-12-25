@@ -260,6 +260,8 @@ class EbpfBackend(CaptureBackend):
         # A small ring buffer tests how writes are refused when it is full.
         if os.environ.get("EBPF_RING_SIZE"):
             cmd += ["--ring-size", os.environ["EBPF_RING_SIZE"]]
+        # Any other flags, such as "--compress --no-prune".
+        cmd += os.environ.get("EBPF_FLAGS", "").split()
         cmd += ["--socket", str(socket_path), str(target_dir)]
 
         log_file = open(log_path, "w")

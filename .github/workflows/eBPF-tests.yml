@@ -44,7 +44,7 @@ jobs:
       - name: 📦 Install build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang llvm libelf-dev zlib1g-dev pkg-config
+          sudo apt-get install -y clang llvm libelf-dev zlib1g-dev libzstd-dev pkg-config
       - name: 🔎 Record kernel and BTF availability
         run: |
           uname -a
@@ -63,6 +63,8 @@ jobs:
           set -e
           "$EBPF_DIR/statediff_apply_vfs" 2>&1 | grep -q Usage
           "$EBPF_DIR/statediff_vfs" 2>&1 | grep -q Usage
+      - name: 🧪 Unit test of the content cache
+        run: make -C "$EBPF_DIR" test
 
   parser-selftest:
     name: "🧪 parser + harness self-test"
@@ -82,7 +84,7 @@ jobs:
       - name: 📦 Install build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang llvm libelf-dev zlib1g-dev pkg-config
+          sudo apt-get install -y clang llvm libelf-dev zlib1g-dev libzstd-dev pkg-config
       - name: ♻️ Cache fetched build deps
         uses: actions/cache@v4
         with:
@@ -122,7 +124,7 @@ jobs:
       - name: 📦 Install build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang llvm libelf-dev zlib1g-dev pkg-config \
+          sudo apt-get install -y clang llvm libelf-dev zlib1g-dev libzstd-dev pkg-config \
             xfsprogs
       - name: ♻️ Cache fetched build deps
         uses: actions/cache@v4
@@ -141,6 +143,13 @@ jobs:
         run: sudo CAPTURE_BACKEND=ebpf ./xdn-fs/test/test_ebpf_cases.py
       - name: 🧪 Run test_capture_cases.py
         run: sudo CAPTURE_BACKEND=ebpf ./xdn-fs/test/test_capture_cases.py
+      - name: 🧪 Run test_ebpf_optimizations.py
+        run: sudo CAPTURE_BACKEND=ebpf ./xdn-fs/test/test_ebpf_optimizations.py
+      - name: 🧪 Run fuzz_differential.py with a cache of four pages
+        run: |
+          sudo CAPTURE_BACKEND=ebpf \
+            EBPF_FLAGS="--compress --coalesce-cache 16384" \
+            ./xdn-fs/test/fuzz_differential.py --seed 1 --num-ops 1000
 
   concurrent-disjoint:
     name: "🧪 L4 concurrent (disjoint subtrees)"
@@ -151,7 +160,7 @@ jobs:
       - name: 📦 Install build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang llvm libelf-dev zlib1g-dev pkg-config
+          sudo apt-get install -y clang llvm libelf-dev zlib1g-dev libzstd-dev pkg-config
       - name: ♻️ Cache fetched build deps
         uses: actions/cache@v4
         with:
@@ -186,7 +195,7 @@ jobs:
       - name: 📦 Install build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang llvm libelf-dev zlib1g-dev pkg-config
+          sudo apt-get install -y clang llvm libelf-dev zlib1g-dev libzstd-dev pkg-config
       - name: ♻️ Cache fetched build deps
         uses: actions/cache@v4
         with:
@@ -221,7 +230,7 @@ jobs:
       - name: 📦 Install build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang llvm libelf-dev zlib1g-dev pkg-config
+          sudo apt-get install -y clang llvm libelf-dev zlib1g-dev libzstd-dev pkg-config
       - name: ♻️ Cache fetched build deps
         uses: actions/cache@v4
         with:
@@ -254,7 +263,7 @@ jobs:
       - name: 📦 Install build deps + python sqlite
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang llvm libelf-dev zlib1g-dev pkg-config \
+          sudo apt-get install -y clang llvm libelf-dev zlib1g-dev libzstd-dev pkg-config \
             python3 python3-dev
       - name: ♻️ Cache fetched build deps
         uses: actions/cache@v4

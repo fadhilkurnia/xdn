@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <zstd.h>
 #include "statediff_vfs.h"
 
 #ifndef RENAME_NOREPLACE
@@ -391,6 +392,59 @@ static const char *op_name(unsigned int op)
 	}
 }
 
+/*
+ * Open a batch for reading. A batch from `statediff_vfs --compress` is a zstd
+ * frame, which is told apart by its first bytes and unpacked into memory. The
+ * caller frees `*unpacked` after closing the file.
+ */
+static FILE *open_batch(const char *path, void **unpacked)
+{
+	unsigned long long size;
+	unsigned int magic = 0;
+	void *packed = NULL;
+	struct stat st;
+	FILE *fp;
+	size_t n;
+
+	fp = fopen(path, "rb");
+	if (!fp)
+		return NULL;
+	if (read_all(fp, &magic, sizeof(magic)) < 0 ||
+	    magic != ZSTD_MAGICNUMBER) {
+		rewind(fp);
+		return fp;
+	}
+
+	rewind(fp);
+	if (fstat(fileno(fp), &st) < 0)
+		goto err;
+	packed = malloc((size_t)st.st_size);
+	if (!packed || read_all(fp, packed, (size_t)st.st_size) < 0)
+		goto err;
+	size = ZSTD_getFrameContentSize(packed, (size_t)st.st_size);
+	if (size == ZSTD_CONTENTSIZE_UNKNOWN || size == ZSTD_CONTENTSIZE_ERROR ||
+	    !size) {
+		errno = EINVAL;
+		goto err;
+	}
+	*unpacked = malloc(size);
+	if (!*unpacked)
+		goto err;
+	n = ZSTD_decompress(*unpacked, size, packed, (size_t)st.st_size);
+	if (ZSTD_isError(n) || n != size) {
+		errno = EINVAL;
+		goto err;
+	}
+	free(packed);
+	fclose(fp);
+	return fmemopen(*unpacked, size, "rb");
+
+err:
+	free(packed);
+	fclose(fp);
+	return NULL;
+}
+
 static void usage(const char *prog)
 {
 	fprintf(stderr, "Usage: %s <vfs_batch.sd> <target_root>\n", prog);
@@ -403,6 +457,7 @@ int main(int argc, char **argv)
 	const char *target_root;
 	unsigned long long i;
 	char resolved_root[PATH_MAX];
+	void *unpacked = NULL;
 	FILE *fp;
 	int err = 0;
 
@@ -432,10 +487,11 @@ int main(int argc, char **argv)
 		}
 	}
 
-	fp = fopen(batch_path, "rb");
+	fp = open_batch(batch_path, &unpacked);
 	if (!fp) {
 		fprintf(stderr, "Failed to open %s: %s\n",
 			batch_path, strerror(errno));
+		free(unpacked);
 		return 1;
 	}
 
@@ -615,5 +671,6 @@ int main(int argc, char **argv)
 
 cleanup:
 	fclose(fp);
+	free(unpacked);
 	return err;
 }

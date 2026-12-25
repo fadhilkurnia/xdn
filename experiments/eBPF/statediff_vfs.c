@@ -24,6 +24,8 @@
 #include <bpf/bpf.h>
 #include <bpf/btf.h>
 #include <bpf/libbpf.h>
+#include <zstd.h>
+#include "known_bytes.h"
 #include "statediff_vfs.h"
 #include "statediff_vfs.skel.h"
 
@@ -57,6 +59,16 @@ static int mmap_snapshot = 0;
  * makes other writers of the same file wait longer.
  */
 static int lock_order = 1;
+
+// Drop changes to files that are deleted later in the same batch.
+static int prune = 1;
+
+// Send batches as zstd frames when that makes them smaller.
+static int compress_batches = 0;
+#define ZSTD_LEVEL 1
+
+// Memory for the content that lets a WRITE hold only the bytes that differ.
+static unsigned long coalesce_cache = 64UL << 20;
 
 // Ring buffer bytes. A small ring makes it easy to test what happens when full.
 static unsigned long ring_size = STATEDIFF_VFS_RING_SIZE;
@@ -109,6 +121,8 @@ struct batch_record {
 	// Set while the fallocate behind this record is still running.
 	int tentative;
 	unsigned long long cookie;
+	// An UNLINK that removed the only name of the file.
+	int last_link;
 };
 
 struct event_batch {
@@ -117,6 +131,8 @@ struct event_batch {
 	size_t cap;
 	size_t tentative_count;
 	unsigned long long next_seq;
+	// The first records are those of an earlier capture that was not sent.
+	size_t optimized;
 };
 
 // The capture socket serves incremental batches to one client.
@@ -171,6 +187,8 @@ struct runtime_state {
 	struct path_table files;
 	// Every known name of each file that has had more than one.
 	struct path_table links;
+	// What the backups have after the batches so far. NULL if switched off.
+	struct known_bytes *known;
 	struct dirty_ranges dirty;
 	struct event_batch batch;
 	struct dio_table dios;
@@ -331,6 +349,9 @@ static int merge_into_prev_write(struct event_batch *b, const char *path,
 
 	prev = &b->records[b->count - 1];
 	if (prev->op != SD_VFS_OP_WRITE)
+		return -1;
+	// An optimized record is final.
+	if (b->count == b->optimized)
 		return -1;
 	/*
 	 * A truncated record marks a segment the staging buffer could not hold
@@ -793,6 +814,33 @@ static char *put_bytes(char *out, const void *data, size_t len)
 	return out + len;
 }
 
+// Replace the encoded batch with a zstd frame, unless that would be larger.
+static int compress_encoded(char **buf, size_t *len)
+{
+	size_t bound = ZSTD_compressBound(*len);
+	char *out = malloc(bound);
+	size_t n;
+
+	if (!out)
+		return -1;
+	n = ZSTD_compress(out, bound, *buf, *len, ZSTD_LEVEL);
+	if (ZSTD_isError(n)) {
+		fprintf(stderr, "Failed to compress a batch: %s\n",
+			ZSTD_getErrorName(n));
+		free(out);
+		errno = EIO;
+		return -1;
+	}
+	if (n >= *len) {
+		free(out);
+		return 0;
+	}
+	free(*buf);
+	*buf = out;
+	*len = n;
+	return 0;
+}
+
 static int encode_batch(const struct event_batch *b, char **buf, size_t *len)
 {
 	struct statediff_vfs_file_header header = {
@@ -828,6 +876,10 @@ static int encode_batch(const struct event_batch *b, char **buf, size_t *len)
 		out = put_bytes(out, record->path, entry.path_len);
 		out = put_bytes(out, record->new_path, entry.new_path_len);
 		out = put_bytes(out, record->data, record->data_len);
+	}
+	if (compress_batches && compress_encoded(buf, len) < 0) {
+		free(*buf);
+		return -1;
 	}
 	return 0;
 }
@@ -1769,7 +1821,9 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 		learn_file(rt, key, path);
 		break;
 	case SD_VFS_OP_UNLINK:
-		record(rt, e, path, NULL, 0);
+		if (record(rt, e, path, NULL, 0) == 0)
+			rt->batch.records[rt->batch.count - 1].last_link =
+				!!(e->flags & SD_VFS_EVENT_F_LAST_LINK);
 		forget_name(rt, key, path, e->flags & SD_VFS_EVENT_F_LAST_LINK);
 		break;
 	case SD_VFS_OP_LINK: {
@@ -1843,6 +1897,13 @@ static void usage(const char *prog)
 		"                     that share a file wait less, but concurrent\n"
 		"                     changes to the same bytes may be replayed in the\n"
 		"                     wrong order.\n"
+		"  --no-prune         Keep the changes to files that are deleted later in\n"
+		"                     the same batch.\n"
+		"  --coalesce-cache BYTES\n"
+		"                     Memory for the content of recent writes, so that a\n"
+		"                     write only sends the bytes that differ. Default\n"
+		"                     64 MiB. 0 sends every write in full.\n"
+		"  --compress         Send batches as zstd frames when that is smaller.\n"
 		"  --ring-size BYTES  Ring buffer size, a power of two. Default 64 MiB.\n"
 		"                     Meant for tests. A write that does not fit is\n"
 		"                     refused with ENOSPC before it changes the file.\n",
@@ -2263,6 +2324,227 @@ static void read_back_all(struct statediff_vfs_bpf *skel,
 	rt->dirty.count = 0;
 }
 
+static void free_record(struct batch_record *record)
+{
+	free(record->path);
+	free(record->new_path);
+	free(record->data);
+	record->path = NULL;
+}
+
+// Close the gaps that free_record() left.
+static void compact_batch(struct event_batch *b)
+{
+	size_t kept = 0;
+	size_t i;
+
+	for (i = 0; i < b->count; i++) {
+		if (b->records[i].path)
+			b->records[kept++] = b->records[i];
+	}
+	b->count = kept;
+}
+
+// A file and the index of the record that removes it.
+#define NEVER_SEEN SIZE_MAX
+#define NOT_REMOVED (SIZE_MAX - 1)
+struct removed_file {
+	struct statediff_vfs_inode_key key;
+	size_t record;
+};
+
+static size_t removed_slot(const struct removed_file *t, size_t mask,
+			   const struct statediff_vfs_inode_key *key)
+{
+	size_t i = (key->ino * 0x9e3779b97f4a7c15ULL ^ key->dev) & mask;
+
+	while (t[i].record != NEVER_SEEN && !key_equal(&t[i].key, key))
+		i = (i + 1) & mask;
+	return i;
+}
+
+/*
+ * Drop the changes to files that a later record in this batch removes. SQLite,
+ * for example, creates and deletes a journal file in every transaction.
+ *
+ * The records are scanned from the newest to the oldest, so a file that is
+ * recreated keeps everything after its last removal. An UNLINK only counts if it
+ * removed the last name, because the content is visible through any other. RENAME
+ * and LINK end the search for the files seen so far: the older records of a file
+ * are what its other path gets its content from.
+ *
+ * The UNLINK stays if the file is older than the batch. If the batch creates it
+ * too, neither record is needed.
+ */
+static int prune_batch(struct event_batch *b)
+{
+	struct removed_file *removed;
+	// Removals from this record on no longer count.
+	size_t barrier = NOT_REMOVED;
+	size_t size = 16;
+	size_t unlinks = 0;
+	size_t i;
+
+	for (i = 0; i < b->count; i++)
+		unlinks += b->records[i].last_link;
+	if (!unlinks)
+		return 0;
+	while (size < unlinks * 2)
+		size *= 2;
+	removed = malloc(size * sizeof(*removed));
+	if (!removed)
+		return -1;
+	for (i = 0; i < size; i++)
+		removed[i].record = NEVER_SEEN;
+
+	for (i = b->count; i-- > 0;) {
+		struct batch_record *record = &b->records[i];
+		struct removed_file *file =
+			&removed[removed_slot(removed, size - 1, &record->key)];
+
+		switch (record->op) {
+		case SD_VFS_OP_RENAME:
+		case SD_VFS_OP_LINK:
+			barrier = i;
+			break;
+		case SD_VFS_OP_UNLINK:
+			if (!record->last_link)
+				break;
+			file->key = record->key;
+			file->record = i;
+			break;
+		case SD_VFS_OP_CREATE:
+		case SD_VFS_OP_SYMLINK:
+			if (file->record < barrier) {
+				free_record(&b->records[file->record]);
+				free_record(record);
+			}
+			// The inode may have been another file before.
+			if (file->record != NEVER_SEEN)
+				file->record = NOT_REMOVED;
+			break;
+		case SD_VFS_OP_WRITE:
+		case SD_VFS_OP_TRUNCATE:
+		case SD_VFS_OP_ZERO_RANGE:
+		case SD_VFS_OP_CHMOD:
+		case SD_VFS_OP_CHOWN:
+			if (file->record < barrier)
+				free_record(record);
+			break;
+		}
+	}
+	free(removed);
+	compact_batch(b);
+	return 0;
+}
+
+struct split_write {
+	struct event_batch *out;
+	const struct batch_record *write;
+};
+
+// Add one part of a WRITE as a record of its own.
+static int add_split_write(void *ctx, size_t start, size_t len)
+{
+	struct split_write *s = ctx;
+	struct batch_record part = *s->write;
+
+	if (s->out->count == s->out->cap && grow_event_batch(s->out) < 0)
+		return -1;
+	part.offset += start;
+	part.size = len;
+	part.data_len = (unsigned int)len;
+	part.path = strdup(s->write->path);
+	part.data = malloc(len);
+	if (!part.path || !part.data) {
+		free(part.path);
+		free(part.data);
+		return -1;
+	}
+	memcpy(part.data, (const char *)s->write->data + start, len);
+	s->out->records[s->out->count++] = part;
+	return 0;
+}
+
+/*
+ * Reduce each WRITE to the bytes that differ from what the backups have by then.
+ * Records before `optimized` went through this in an earlier capture that could
+ * not be sent, and the cache already counts them.
+ */
+static int coalesce_batch(struct runtime_state *rt)
+{
+	struct event_batch *b = &rt->batch;
+	struct event_batch out = { .next_seq = b->next_seq };
+	size_t i;
+
+	for (i = 0; i < b->count; i++) {
+		struct batch_record *record = &b->records[i];
+
+		if (i >= b->optimized) {
+			struct split_write split = { &out, record };
+
+			switch (record->op) {
+			case SD_VFS_OP_WRITE:
+				// Each part repeats the header and the path.
+				if (known_bytes_write(
+					    rt->known, &record->key,
+					    record->offset, record->data,
+					    record->data_len,
+					    sizeof(struct statediff_vfs_record_header) +
+					    strlen(record->path),
+					    add_split_write, &split) < 0)
+					goto err;
+				continue;
+			case SD_VFS_OP_CREATE:
+				known_bytes_forget(rt->known, &record->key, 0,
+						   ULLONG_MAX);
+				break;
+			case SD_VFS_OP_UNLINK:
+				if (record->last_link)
+					known_bytes_forget(rt->known,
+							   &record->key, 0,
+							   ULLONG_MAX);
+				break;
+			case SD_VFS_OP_TRUNCATE:
+				known_bytes_forget(rt->known, &record->key,
+						   record->size, ULLONG_MAX);
+				break;
+			case SD_VFS_OP_ZERO_RANGE:
+				known_bytes_forget(rt->known, &record->key,
+						   record->offset,
+						   record->offset + record->size);
+				break;
+			}
+		}
+		if (out.count == out.cap && grow_event_batch(&out) < 0)
+			goto err;
+		out.records[out.count++] = *record;
+		// The new batch owns the strings and the data now.
+		record->path = NULL;
+		record->new_path = NULL;
+		record->data = NULL;
+	}
+	free_event_batch(b);
+	*b = out;
+	return 0;
+
+err:
+	free_event_batch(&out);
+	return -1;
+}
+
+static int optimize_batch(struct runtime_state *rt)
+{
+	if (rt->batch.count == rt->batch.optimized)
+		return 0;
+	if (prune && !rt->batch.optimized && prune_batch(&rt->batch) < 0)
+		return -1;
+	if (rt->known && coalesce_batch(rt) < 0)
+		return -1;
+	rt->batch.optimized = rt->batch.count;
+	return 0;
+}
+
 // Collect everything that happened up to now, and fail closed if any is lost.
 static int close_batch(struct statediff_vfs_bpf *skel, struct ring_buffer *rb,
 		       struct runtime_state *rt)
@@ -2280,6 +2562,11 @@ static int close_batch(struct statediff_vfs_bpf *skel, struct ring_buffer *rb,
 	read_back_all(skel, rb, rt);
 	if (check_capture_loss(skel) < 0)
 		rt->batch_error = 1;
+	if (!rt->batch_error && optimize_batch(rt) < 0) {
+		fprintf(stderr, "Failed to optimize a batch: %s\n",
+			strerror(errno));
+		rt->batch_error = 1;
+	}
 	return rt->batch_error ? -1 : 0;
 }
 
@@ -2299,8 +2586,10 @@ static int capture_and_send(struct capture_socket *sock, int discard,
 		return -1;
 	}
 
-	if (discard)
+	if (discard) {
 		reset_event_batch(&rt->batch);
+		known_bytes_clear(rt->known);
+	}
 	if (send_batch(sock->client_fd, &rt->batch) < 0) {
 		fprintf(stderr,
 			"Failed to send VFS batch; retaining %zu record(s): %s\n",
@@ -2415,6 +2704,22 @@ int main(int argc, char **argv)
 			mmap_snapshot = 1;
 		} else if (strcmp(argv[i], "--no-lock-order") == 0) {
 			lock_order = 0;
+		} else if (strcmp(argv[i], "--no-prune") == 0) {
+			prune = 0;
+		} else if (strcmp(argv[i], "--compress") == 0) {
+			compress_batches = 1;
+		} else if (strcmp(argv[i], "--coalesce-cache") == 0 &&
+			   i + 1 < argc) {
+			char *end;
+
+			errno = 0;
+			coalesce_cache = strtoul(argv[i + 1], &end, 0);
+			if (errno || end == argv[i + 1] || *end) {
+				fprintf(stderr, "Invalid cache size %s\n",
+					argv[i + 1]);
+				return 1;
+			}
+			consumed_args = 2;
 		} else if (strcmp(argv[i], "--ring-size") == 0 && i + 1 < argc) {
 			if (parse_ring_size(argv[i + 1]) < 0)
 				return 1;
@@ -2441,6 +2746,15 @@ int main(int argc, char **argv)
 	}
 
 	rt.batch.next_seq = 1;
+	// Anything less than a page could not hold a single one.
+	if (coalesce_cache >= 4096) {
+		rt.known = known_bytes_new(coalesce_cache);
+		if (!rt.known) {
+			fprintf(stderr, "Failed to allocate the content cache\n");
+			return 1;
+		}
+	}
+
 	if (!realpath(target_dir, resolved)) {
 		fprintf(stderr, "Failed to resolve %s: %s\n",
 			target_dir, strerror(errno));
@@ -2717,5 +3031,6 @@ cleanup:
 	free_path_table(&rt.files);
 	free_path_table(&rt.links);
 	free(rt.dirty.entries);
+	known_bytes_free(rt.known);
 	return err < 0 ? -err : err;
 }

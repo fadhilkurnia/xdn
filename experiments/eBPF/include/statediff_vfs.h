@@ -27,7 +27,7 @@
 
 /*
  * A socket client sends 'g' and receives a little-endian 64-bit length followed
- * by a VFS1 batch.
+ * by a VFS1 batch, or by a zstd frame that holds one if --compress is given.
  * Zero means no mutations and UINT64_MAX means capture failed.
  *
  * 'c' discards the pending mutations and answers with a zero length. Use it when
