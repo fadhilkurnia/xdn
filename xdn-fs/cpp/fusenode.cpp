@@ -472,6 +472,10 @@ static void fn_init(void* userdata, struct fuse_conn_info* conn) {
                       "does not advertise it\n");
     }
   }
+  // Have the kernel turn open(O_TRUNC) into an open plus a setattr(size=0),
+  // which fn_setattr performs and captures. libfuse asks for atomic O_TRUNC by
+  // default; fn_open would then have to truncate and record it itself.
+  conn->want &= ~FUSE_CAP_ATOMIC_O_TRUNC;
   if (conn->capable & FUSE_CAP_EXPORT_SUPPORT)
     conn->want |= FUSE_CAP_EXPORT_SUPPORT;
   conn->max_write = 262144;  // parity with the high-level build (256 KiB)
@@ -1073,15 +1077,29 @@ static void fn_write(fuse_req_t req, fuse_ino_t ino, const char* buf,
                       size_t size, off_t off, struct fuse_file_info* fi) {
   int fd = g_writeback_cache ? get_io_fd(get_inode(ino), true) : (int)fi->fh;
   if (fd < 0) return (void)fuse_reply_err(req, errno ? errno : EBADF);
+  // A page flush can arrive on a handle that was opened with O_APPEND, where
+  // pwrite ignores the offset and appends the page to the file. Write such a
+  // page through a descriptor of our own. (Under writeback the shared I/O fd
+  // never has O_APPEND.)
+  int own_fd = -1;
+  if (!g_writeback_cache && fi->writepage &&
+      (fcntl(fd, F_GETFL) & O_APPEND)) {
+    char procname[64];
+    snprintf(procname, sizeof(procname), "/proc/self/fd/%i", inode_fd(ino));
+    fd = own_fd = open(procname, O_WRONLY);
+    if (own_fd < 0) return (void)fuse_reply_err(req, errno);
+  }
   uint64_t t0 = g_profile ? now_ns() : 0;
   ssize_t res = pwrite(fd, buf, size, off);
+  int write_errno = errno;
+  if (own_fd >= 0) close(own_fd);
   if (g_profile) {
     uint64_t t1 = now_ns();
     p_nwrite.fetch_add(1, std::memory_order_relaxed);
     p_pwrite_ns.fetch_add(t1 - t0, std::memory_order_relaxed);
     if (res > 0) p_write_bytes.fetch_add((uint64_t)res, std::memory_order_relaxed);
   }
-  if (res == -1) return (void)fuse_reply_err(req, errno);
+  if (res == -1) return (void)fuse_reply_err(req, write_errno);
   if (g_capture && res > 0) {
     // Key by the inode's stable cap_id (NOT any path): under writeback the
     // kernel may flush this write after an intervening rename, and the harvest

@@ -66,9 +66,13 @@ class MariadbAdapter(MysqlAdapter):
                 f"{result.stderr}"
             )
 
+        # On an empty data dir the entrypoint first runs a temporary server,
+        # which accepts this query over the unix socket and then shuts down.
+        # Only the final server listens on TCP.
         for _ in range(360):
             chk = subprocess.run(
                 ["sudo", "docker", "exec", self.container, self.client_cmd,
+                 "-h127.0.0.1", "--protocol=tcp",
                  "-uroot", "-ptest", "--silent", "--skip-column-names",
                  "-e", "SELECT 1"],
                 capture_output=True,
