@@ -88,12 +88,6 @@ ALL_OP_TYPES = [
 # pair has the same push-vs-pwrite ordering race as overlapping writes,
 # and unlike writes, we can't sidestep it with thread-owned offsets.
 
-# The op list is built here rather than by fuzz_differential.pick_op(), so
-# the backend's unsupported-op mask is not inherited and is applied again.
-if BACKEND.unsupported_ops:
-    ALL_OP_TYPES = [o for o in ALL_OP_TYPES
-                    if o not in BACKEND.unsupported_ops]
-
 
 def gen_op(rng, thread_id):
     op_type = rng.choice(ALL_OP_TYPES)

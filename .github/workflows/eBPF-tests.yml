@@ -3,9 +3,6 @@
 # Mirrors .github/workflows/fuselog-tests.yml: the same harnesses under
 # xdn-fs/test/ are driven against the eBPF capturer via CAPTURE_BACKEND=ebpf.
 #
-# The one difference is coverage. The eBPF probe set has no hook for chmod,
-# chown, hardlink or symlink, so those operations are not generated and not
-# tested here; see EBPF_UNSUPPORTED_OPS in xdn-fs/test/capture_backend.py.
 # Every job needs root, because loading BPF programs is privileged.
 name: "eBPF tests"
 
@@ -110,6 +107,40 @@ jobs:
             /tmp/fuselog-fuzz-fail-*/
             /tmp/xdn-fuselog/fuselog.log
           if-no-files-found: ignore
+
+  capture-cases:
+    name: "🧪 regression cases (${{ matrix.fs }})"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # XFS writes and reflinks take other kernel paths than ext4.
+        fs: [ext4, xfs]
+    steps:
+      - uses: actions/checkout@v5
+      - name: 📦 Install build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm libelf-dev zlib1g-dev pkg-config \
+            xfsprogs
+      - name: ♻️ Cache fetched build deps
+        uses: actions/cache@v4
+        with:
+          path: experiments/eBPF/.deps
+          key: ebpf-deps-${{ hashFiles('experiments/eBPF/Makefile') }}
+      - name: 🏗️ Build capturer
+        run: make -C "$EBPF_DIR" all
+      - name: 💽 Mount the test directory
+        run: |
+          truncate -s 2G /tmp/disk.img
+          mkfs.${{ matrix.fs }} -q /tmp/disk.img
+          sudo mkdir -p /tmp/xdn-fuselog
+          sudo mount -o loop /tmp/disk.img /tmp/xdn-fuselog
+      - name: 🧪 Run test_ebpf_cases.py
+        run: sudo CAPTURE_BACKEND=ebpf ./xdn-fs/test/test_ebpf_cases.py
+      - name: 🧪 Run test_capture_cases.py
+        run: sudo CAPTURE_BACKEND=ebpf ./xdn-fs/test/test_capture_cases.py
 
   concurrent-disjoint:
     name: "🧪 L4 concurrent (disjoint subtrees)"
@@ -254,6 +285,7 @@ jobs:
       - build
       - parser-selftest
       - differential
+      - capture-cases
       - concurrent-disjoint
       - concurrent-overlap
       - harvest-invariant

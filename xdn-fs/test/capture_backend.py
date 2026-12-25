@@ -9,8 +9,7 @@ the eBPF VFS capturer. The backend is picked with CAPTURE_BACKEND:
     fuselog (default)  FUSE mount; fuselog + fuselog-apply
     ebpf               VFS probes; statediff_vfs + statediff_apply_vfs
 
-Each backend class below documents its own requirements and what it cannot
-capture.
+Each backend class below documents its own requirements.
 """
 
 from __future__ import annotations
@@ -28,11 +27,6 @@ PROJECT_ROOT = SCRIPT_DIR.parent.parent
 
 FUSELOG = "fuselog"
 EBPF = "ebpf"
-
-# Mirrors fuzz_differential's OP_* string constants. Spelled as literals
-# rather than imported because fuzz_differential imports this module, and a
-# circular import would be the only thing gained.
-EBPF_UNSUPPORTED_OPS = frozenset({"chmod", "chown", "link", "symlink"})
 
 
 def backend_name() -> str:
@@ -95,8 +89,6 @@ class CaptureBackend(ABC):
     name: str = ""
     # True when the target directory is a mount point that must be unmounted.
     is_mount: bool = False
-    # Ops the harness must not generate because this backend cannot see them.
-    unsupported_ops: frozenset = frozenset()
 
     @property
     @abstractmethod
@@ -145,7 +137,6 @@ class FuselogBackend(CaptureBackend):
 
     name = FUSELOG
     is_mount = True
-    unsupported_ops = frozenset()
 
     @property
     def capture_bin(self) -> Path:
@@ -222,7 +213,6 @@ class EbpfBackend(CaptureBackend):
 
     name = EBPF
     is_mount = False
-    unsupported_ops = EBPF_UNSUPPORTED_OPS
 
     @property
     def capture_bin(self) -> Path:

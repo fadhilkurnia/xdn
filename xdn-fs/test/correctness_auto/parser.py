@@ -397,6 +397,10 @@ SD_VFS_OP_RENAME = 5
 SD_VFS_OP_MKDIR = 6
 SD_VFS_OP_RMDIR = 7
 SD_VFS_OP_ZERO_RANGE = 14
+SD_VFS_OP_LINK = 17
+SD_VFS_OP_SYMLINK = 18
+SD_VFS_OP_CHMOD = 19
+SD_VFS_OP_CHOWN = 20
 
 # Fallocate-as-zero-range has no FLG3 equivalent, so it needs an SD_TYPE of
 # its own rather than being folded into WRITE or TRUNCATE (it is neither: it
@@ -414,6 +418,10 @@ _VFS1_OP_TO_SD_TYPE = {
     SD_VFS_OP_MKDIR: SD_TYPE_MKDIR,
     SD_VFS_OP_RMDIR: SD_TYPE_RMDIR,
     SD_VFS_OP_ZERO_RANGE: SD_TYPE_ZERO_RANGE,
+    SD_VFS_OP_LINK: SD_TYPE_LINK,
+    SD_VFS_OP_SYMLINK: SD_TYPE_SYMLINK,
+    SD_VFS_OP_CHMOD: SD_TYPE_CHMOD,
+    SD_VFS_OP_CHOWN: SD_TYPE_CHOWN,
 }
 
 # struct statediff_vfs_file_header: magic u32, version u16, flags u16,
@@ -425,9 +433,8 @@ VFS1_RECORD_HEADER = struct.Struct("<QIIQQIIII")
 assert VFS1_FILE_HEADER.size == 24, VFS1_FILE_HEADER.size
 assert VFS1_RECORD_HEADER.size == 48, VFS1_RECORD_HEADER.size
 
-# Mirrors MAX_REPLAY_RECORDS / MAX_REPLAY_DATA in statediff_apply_vfs.c, so
-# this parser rejects exactly what the replay binary would reject.
-VFS1_MAX_RECORDS = 1_000_000
+# Mirrors MAX_REPLAY_DATA in statediff_apply_vfs.c, so this parser rejects
+# exactly what the replay binary would reject.
 VFS1_MAX_DATA = 16 * 1024 * 1024
 _VFS1_PATH_MAX = 4096
 
@@ -454,8 +461,8 @@ class Vfs1Parser(WireFormatParser):
           seq u64, op u32, flags u32, offset u64, size u64, mode u32,
           path_len u32, new_path_len u32, data_len u32
           path[path_len]                 (not NUL-terminated)
-          new_path[new_path_len]         (RENAME only)
-          data[data_len]                 (WRITE only)
+          new_path[new_path_len]         (RENAME and LINK only)
+          data[data_len]                 (WRITE and SYMLINK only)
 
     payload_size counts the records only -- headers, paths and data -- and
     excludes the 24-byte file header. Over the socket the length prefix is
@@ -488,11 +495,6 @@ class Vfs1Parser(WireFormatParser):
                 f"unsupported VFS1 version {version} (this parser "
                 f"understands {VFS1_VERSION})"
             )
-        if record_count > VFS1_MAX_RECORDS:
-            raise ParseError(
-                f"record_count {record_count} exceeds the replay ceiling "
-                f"({VFS1_MAX_RECORDS})"
-            )
 
         fid_to_path: Dict[int, str] = {}
         path_to_fid: Dict[str, int] = {}
@@ -517,7 +519,9 @@ class Vfs1Parser(WireFormatParser):
                     f"of data, over the replay ceiling ({VFS1_MAX_DATA})"
                 )
 
-            path = self._read_path(reader, path_len, i, seq, "path")
+            path = self._read_path(
+                reader, path_len, i, seq, "path",
+                root_allowed=op in (SD_VFS_OP_CHMOD, SD_VFS_OP_CHOWN))
             new_path = (self._read_path(reader, new_path_len, i, seq, "new_path")
                         if new_path_len else None)
             data = reader.read(data_len) if data_len else None
@@ -555,7 +559,8 @@ class Vfs1Parser(WireFormatParser):
         return ParsedBatch(fid_to_path=fid_to_path, statediffs=statediffs)
 
     @staticmethod
-    def _read_path(reader, length: int, idx: int, seq: int, which: str) -> str:
+    def _read_path(reader, length: int, idx: int, seq: int, which: str,
+                   root_allowed: bool = False) -> str:
         # read_string() in statediff_apply_vfs.c rejects a zero length and
         # anything at or past PATH_MAX before it reads a byte.
         if length == 0 or length >= _VFS1_PATH_MAX:
@@ -565,6 +570,9 @@ class Vfs1Parser(WireFormatParser):
             )
         raw = reader.read(length)
         path = raw.decode("utf-8", errors="replace")
+        # "." names the root of the tree, whose mode and owner can change.
+        if root_allowed and path == ".":
+            return path
         if not vfs1_path_is_safe(path):
             raise ParseError(
                 f"record {idx + 1} (seq={seq}) carries an unsafe {which} "
@@ -584,14 +592,20 @@ class Vfs1Parser(WireFormatParser):
         producer bug surfaces at harvest time with the record number attached,
         rather than as a bare non-zero exit from the replay binary."""
         where = f"record {idx + 1} (seq={seq}, op={op})"
-        if op == SD_VFS_OP_RENAME:
+        if op in (SD_VFS_OP_RENAME, SD_VFS_OP_LINK):
             if new_path is None:
-                raise ParseError(f"{where}: RENAME without a new path")
+                raise ParseError(f"{where}: RENAME or LINK without a new path")
             if data_len:
-                raise ParseError(f"{where}: RENAME must not carry data")
+                raise ParseError(f"{where}: RENAME or LINK must not carry data")
             return
         if new_path is not None:
-            raise ParseError(f"{where}: only RENAME may carry a new path")
+            raise ParseError(
+                f"{where}: only RENAME and LINK may carry a new path")
+        if op == SD_VFS_OP_SYMLINK:
+            if not 0 < data_len < _VFS1_PATH_MAX:
+                raise ParseError(
+                    f"{where}: SYMLINK target has {data_len} bytes")
+            return
         if op == SD_VFS_OP_WRITE:
             if data_len != size:
                 raise ParseError(
@@ -601,7 +615,7 @@ class Vfs1Parser(WireFormatParser):
             return
         if data_len:
             raise ParseError(
-                f"{where}: only WRITE may carry data, but {data_len} "
+                f"{where}: only WRITE and SYMLINK may carry data, but {data_len} "
                 f"bytes are present"
             )
 
@@ -611,7 +625,7 @@ class Vfs1Parser(WireFormatParser):
         if op == SD_VFS_OP_WRITE:
             return StateDiff(sd_type=sd_type, fid=fid, offset=offset,
                              size=size, data=data)
-        if op == SD_VFS_OP_RENAME:
+        if op in (SD_VFS_OP_RENAME, SD_VFS_OP_LINK):
             return StateDiff(sd_type=sd_type, fid=fid, to_fid=to_fid)
         if op == SD_VFS_OP_TRUNCATE:
             return StateDiff(sd_type=sd_type, fid=fid, size=size)
@@ -622,7 +636,16 @@ class Vfs1Parser(WireFormatParser):
             # widening the shared dataclass for one op.
             return StateDiff(sd_type=sd_type, fid=fid, offset=offset,
                              size=size, mode=flags)
+        # The owner rides in offset (uid) and size (gid).
         if op in (SD_VFS_OP_CREATE, SD_VFS_OP_MKDIR):
+            return StateDiff(sd_type=sd_type, fid=fid, uid=offset, gid=size,
+                             mode=mode)
+        if op == SD_VFS_OP_SYMLINK:
+            return StateDiff(sd_type=sd_type, fid=fid, uid=offset, gid=size,
+                             symlink_target=data)
+        if op == SD_VFS_OP_CHOWN:
+            return StateDiff(sd_type=sd_type, fid=fid, uid=offset, gid=size)
+        if op == SD_VFS_OP_CHMOD:
             return StateDiff(sd_type=sd_type, fid=fid, mode=mode)
         # UNLINK, RMDIR
         return StateDiff(sd_type=sd_type, fid=fid)

@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""Regression cases for changes that fuselog once failed to capture.
+"""Regression cases for changes that a recorder once failed to capture.
 
 fuzz_differential.py harvests once, at the end of a run. These cases harvest
 the way XDN does, many times over the life of a file, and replay each batch
 onto the same directory. Every case checks tree(A) == tree(C) after its last
 harvest, and the content of A against what the application wrote.
 
-Every case runs with FUSELOG_WRITEBACK_CACHE off and on.
+With the fuselog backend, every case runs with FUSELOG_WRITEBACK_CACHE off and
+on. test_ebpf_cases.py holds the cases that only concern the eBPF recorder.
 
 Run:
   ./xdn-fs/test/test_capture_cases.py
   ./xdn-fs/test/test_capture_cases.py mmap        # only cases matching "mmap"
   FUSELOG_BIN=bin/fusenode ./xdn-fs/test/test_capture_cases.py
+  CAPTURE_BACKEND=ebpf ./xdn-fs/test/test_capture_cases.py      # as root
 """
 
 import mmap
@@ -246,7 +248,7 @@ def case_sqlite_batch_inside_transaction():
 
 def case_random_ops_small_batches():
     """fuzz_differential's random ops, harvested every few ops."""
-    writeback = os.environ["FUSELOG_WRITEBACK_CACHE"] == "1"
+    writeback = os.environ.get("FUSELOG_WRITEBACK_CACHE") == "1"
     if writeback:
         # Known limitation of fuselog (see fuselog_init): with the writeback
         # cache, the kernel caches each name of a hard-linked file separately.
@@ -274,11 +276,18 @@ def case_random_ops_small_batches():
                 recent.clear()
 
 
+class ExpectedFailure(Exception):
+    """Raised by a case whose capture had to fail, and did."""
+
+
 def run_case(case):
     ensure_clean_dirs()
     proc = start_fuselog()
     try:
-        case()
+        try:
+            case()
+        except ExpectedFailure:
+            return
         os.sync()
         replicate()
         diffs = compare_trees("A", snapshot_tree(A), "C",
@@ -289,35 +298,49 @@ def run_case(case):
         stop_fuselog(proc)
 
 
+def run_cases(cases, label=""):
+    """Run (name, function) pairs and return how many failed."""
+    failed = 0
+    for name, fn in cases:
+        start = time.time()
+        try:
+            run_case(fn)
+            verdict = "PASS"
+        except Exception as e:  # report every case, not only the first
+            failed += 1
+            verdict = f"FAIL\n{type(e).__name__}: {e}"
+            if not isinstance(e, AssertionError):
+                verdict += "\n" + tail_file(BASE_DIR / "fuselog.log", 1500)
+        log(f"{label}{name} ({time.time() - start:.1f}s): {verdict}")
+    return failed
+
+
+def select_cases(namespace):
+    """The case_* functions of a module whose name contains an argument."""
+    wanted = sys.argv[1:] or [""]
+    return [(name[len("case_"):], fn) for name, fn in namespace.items()
+            if name.startswith("case_") and any(w in name for w in wanted)]
+
+
+def finish(total, failed):
+    shutil.rmtree(BASE_DIR, ignore_errors=True)
+    log(f"{total - failed} passed, {failed} failed")
+    return 1 if failed or not total else 0
+
+
 def main():
-    if BACKEND.name != "fuselog":
-        log("error: these cases need the fuselog backend")
-        return 2
     problem = BACKEND.preflight()
     if problem:
         log(f"error: {problem}")
         return 2
-    wanted = sys.argv[1] if len(sys.argv) > 1 else ""
-    cases = [(name[len("case_"):], fn) for name, fn in globals().items()
-             if name.startswith("case_") and wanted in name]
+    cases = select_cases(globals())
+    if BACKEND.name != "fuselog":
+        return finish(len(cases), run_cases(cases))
     failed = 0
     for writeback in ("0", "1"):
         os.environ["FUSELOG_WRITEBACK_CACHE"] = writeback
-        for name, fn in cases:
-            start = time.time()
-            try:
-                run_case(fn)
-                verdict = "PASS"
-            except Exception as e:  # report every case, not only the first
-                failed += 1
-                verdict = f"FAIL\n{type(e).__name__}: {e}"
-                if not isinstance(e, AssertionError):
-                    verdict += "\n" + tail_file(BASE_DIR / "fuselog.log", 1500)
-            log(f"writeback={writeback} {name} "
-                f"({time.time() - start:.1f}s): {verdict}")
-    shutil.rmtree(BASE_DIR, ignore_errors=True)
-    log(f"{2 * len(cases) - failed} passed, {failed} failed")
-    return 1 if failed or not cases else 0
+        failed += run_cases(cases, f"writeback={writeback} ")
+    return finish(2 * len(cases), failed)
 
 
 if __name__ == "__main__":

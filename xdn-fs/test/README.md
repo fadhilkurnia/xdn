@@ -64,6 +64,25 @@ A store through `mmap` is captured when the kernel writes the page back
 (`msync`, `munmap`, closing the last handle, or background writeback), not at
 the moment of the store.
 
+With `CAPTURE_BACKEND=ebpf` the same cases run against the eBPF recorder.
+
+## eBPF recorder (`test_ebpf_cases.py`)
+
+The eBPF recorder only sees the kernel functions it hooks, so
+`test_ebpf_cases.py` has a case for each way to change a file: `chmod`, `chown`,
+links, `O_TMPFILE`, io_uring, `splice`, `copy_file_range`, reflinks, AIO, and so
+on. A change that cannot be replayed has to fail the capture.
+
+```bash
+sudo CAPTURE_BACKEND=ebpf ./xdn-fs/test/test_ebpf_cases.py
+```
+
+On a kernel with full or lazy preemption (`cat /sys/kernel/debug/sched/preempt`),
+the concurrent harnesses can end with a failed capture and `skipped_runs` in the
+log. The recorder's README explains why.
+
+The reflink case is skipped on ext4. To run it, mount XFS on `/tmp/xdn-fuselog`.
+
 ## Layer 5: real-database integration (`fuzz_db.py`)
 
 A different oracle from the Layer 3/4 tests: instead of comparing the

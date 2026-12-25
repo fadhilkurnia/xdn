@@ -18,9 +18,7 @@ Which capturer runs is chosen with CAPTURE_BACKEND (see capture_backend.py):
                      All three assertions apply.
   ebpf               Attaches VFS probes and traces A as an ordinary
                      directory, replaying with statediff_apply_vfs. A == B
-                     holds by construction so that leg is skipped, and
-                     chmod/chown/hardlink/symlink are not generated because
-                     the probe set cannot observe them.
+                     holds by construction so that leg is skipped.
 
 Requires:
   - Linux, and the selected backend's two binaries:
@@ -63,7 +61,7 @@ SOCKET_PATH = BASE_DIR / "test.sock"
 STATEDIFF_FILE = BASE_DIR / "statediff.bin"
 
 # The capture mechanism under test. CAPTURE_BACKEND=ebpf swaps start/stop and
-# replay and narrows the generated op set; the default leaves every fuselog
+# replay; the default leaves every fuselog
 # code path exactly as it was. capture_backend.py documents what differs.
 BACKEND = capture_backend.get_backend()
 
@@ -331,13 +329,6 @@ def pick_op(rng, entries):
     # A/B the writeback path); op *semantics* are unchanged.
     if os.environ.get("FUZZ_NO_HARDLINK"):
         op_types = [o for o in op_types if o != OP_LINK]
-    # Ops the active backend cannot observe are dropped: A and B would be
-    # mutated while the capture stayed silent, so C would diverge over a gap
-    # the backend never claimed to cover. The eBPF probe set has no
-    # vfs_link/vfs_symlink/setattr hook, so chmod, chown, link and symlink are
-    # excluded -- recorded in capture_backend.EBPF_UNSUPPORTED_OPS.
-    if BACKEND.unsupported_ops:
-        op_types = [o for o in op_types if o not in BACKEND.unsupported_ops]
     cur_uid = os.getuid()
     cur_gid = os.getgid()
 

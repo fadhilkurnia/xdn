@@ -35,4 +35,42 @@ sudo ./statediff_vfs --socket <socket_path> <target_dir>
 
 The client sends the byte `g` and reads an eight-byte little-endian length
 followed by the batch, which also clears it; length `0` means no mutations and
-`UINT64_MAX` means capture failed.
+`UINT64_MAX` means capture failed. After a failure the capturer exits, because
+the changes it missed cannot be recovered.
+
+The byte `c` discards the pending mutations and is answered with length `0`. Use
+it when the backups get the current files some other way. Reading a batch with `g`
+and ignoring it is not enough, because later batches only hold what changed since.
+
+## What is captured
+
+Creation, content, size, mode, and owner of regular files; directories; symbolic
+links; hard links; renames; and deletions. Content written with `write(2)` and
+its variants and with Linux AIO is recorded as it is written. For io_uring,
+`copy_file_range(2)`, reflinks, `splice(2)`, `sendfile(2)`, and shared mappings
+(with `--mmap-snapshot`), the capturer records which range changed and reads the
+bytes from the file at the end of the capture.
+
+The capture fails, instead of leaving something out, for:
+
+- a directory that is moved into or out of the tree,
+- `RENAME_EXCHANGE` and `RENAME_WHITEOUT`,
+- `fallocate(2)` modes that shift data,
+- a change through a file descriptor whose file lost every name known here,
+- events that the kernel skipped. With full or lazy preemption (the only choices
+  since Linux 7.0), the kernel may switch threads inside one of the recorder's
+  programs, and then skips that program for other threads on the same CPU. The
+  kernel counts this for the whole machine, so a write by an unrelated process
+  can also fail the capture. The recorder can't prevent it and prints a warning
+  when it starts. Prefer a kernel with voluntary preemption
+  (`preempt=voluntary`, the default of Ubuntu's 6.8 kernel).
+
+Not captured, and not reported:
+
+- extended attributes, ACLs, and timestamps,
+- sockets, FIFOs, and device files,
+- a change made through a hard link outside the tree,
+- stores through a shared mapping without `--mmap-snapshot`; the capturer prints a
+  warning when it starts,
+- io_uring, `splice`, `sendfile`, and `copy_file_range` on filesystems other than
+  ext4, XFS, and F2FS.

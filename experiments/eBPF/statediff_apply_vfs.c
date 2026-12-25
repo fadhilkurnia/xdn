@@ -15,7 +15,6 @@
 #endif
 
 #define MAX_REPLAY_DATA (16U * 1024U * 1024U)
-#define MAX_REPLAY_RECORDS 1000000ULL
 #define ZERO_RANGE_CHUNK (64U * 1024U)
 
 static int read_all(FILE *fp, void *buf, size_t len)
@@ -62,6 +61,13 @@ static int path_is_safe(const char *path)
 		token = strtok_r(NULL, "/", &saveptr);
 	}
 	return 1;
+}
+
+// The target root itself can only change its mode and owner.
+static int is_root_metadata(unsigned int op, const char *path)
+{
+	return (op == SD_VFS_OP_CHMOD || op == SD_VFS_OP_CHOWN) &&
+	       strcmp(path, ".") == 0;
 }
 
 static int join_path(const char *root, const char *rel, char *out,
@@ -126,7 +132,17 @@ static int read_string(FILE *fp, unsigned int len, char **out)
 	return 0;
 }
 
-static int apply_create(const char *path, unsigned int mode)
+// Only root can give files away. Anyone else replays the content alone.
+static int set_owner(const char *path, unsigned long long uid,
+		     unsigned long long gid)
+{
+	if (geteuid() != 0)
+		return 0;
+	return lchown(path, (uid_t)uid, (gid_t)gid);
+}
+
+static int apply_create(const char *path, unsigned int mode,
+			unsigned long long uid, unsigned long long gid)
 {
 	int fd;
 
@@ -137,7 +153,34 @@ static int apply_create(const char *path, unsigned int mode)
 		return -1;
 	if (close(fd) < 0)
 		return -1;
+	// chown clears the setuid bit, so the mode comes last.
+	if (set_owner(path, uid, gid) < 0)
+		return -1;
 	return chmod(path, mode & 07777);
+}
+
+static int apply_link(const char *path, const char *new_path)
+{
+	if (ensure_parent_dirs(new_path) < 0)
+		return -1;
+	return link(path, new_path);
+}
+
+static int apply_symlink(const char *path, const char *data,
+			 unsigned int data_len, unsigned long long uid,
+			 unsigned long long gid)
+{
+	char target[PATH_MAX];
+
+	if (!data_len || data_len >= sizeof(target)) {
+		errno = EINVAL;
+		return -1;
+	}
+	memcpy(target, data, data_len);
+	target[data_len] = '\0';
+	if (ensure_parent_dirs(path) < 0 || symlink(target, path) < 0)
+		return -1;
+	return set_owner(path, uid, gid);
 }
 
 static int apply_write(const char *path, unsigned long long offset,
@@ -237,7 +280,8 @@ static int apply_unlink(const char *path)
 	return 0;
 }
 
-static int apply_mkdir(const char *path, unsigned int mode)
+static int apply_mkdir(const char *path, unsigned int mode,
+		       unsigned long long uid, unsigned long long gid)
 {
 	struct stat st;
 
@@ -248,6 +292,8 @@ static int apply_mkdir(const char *path, unsigned int mode)
 		if (errno != EEXIST || lstat(path, &st) < 0 || !S_ISDIR(st.st_mode))
 			return -1;
 	}
+	if (set_owner(path, uid, gid) < 0)
+		return -1;
 	return chmod(path, mode & 07777);
 }
 
@@ -332,6 +378,14 @@ static const char *op_name(unsigned int op)
 		return "RMDIR";
 	case SD_VFS_OP_ZERO_RANGE:
 		return "ZERO";
+	case SD_VFS_OP_LINK:
+		return "LINK";
+	case SD_VFS_OP_SYMLINK:
+		return "SYMLINK";
+	case SD_VFS_OP_CHMOD:
+		return "CHMOD";
+	case SD_VFS_OP_CHOWN:
+		return "CHOWN";
 	default:
 		return "UNKNOWN";
 	}
@@ -387,8 +441,7 @@ int main(int argc, char **argv)
 
 	if (read_all(fp, &header, sizeof(header)) < 0 ||
 	    header.magic != STATEDIFF_VFS_MAGIC ||
-	    header.version != STATEDIFF_VFS_VERSION ||
-	    header.record_count > MAX_REPLAY_RECORDS) {
+	    header.version != STATEDIFF_VFS_VERSION) {
 		fprintf(stderr, "Invalid VFS statediff file: %s\n", batch_path);
 		err = 1;
 		goto cleanup;
@@ -404,7 +457,11 @@ int main(int argc, char **argv)
 
 		if (read_all(fp, &record, sizeof(record)) < 0 ||
 		    read_string(fp, record.path_len, &path) < 0 ||
-		    join_path(resolved_root, path, old_full, sizeof(old_full)) < 0) {
+		    (is_root_metadata(record.op, path) ?
+		     snprintf(old_full, sizeof(old_full), "%s",
+			      resolved_root) < 0 :
+		     join_path(resolved_root, path, old_full,
+			       sizeof(old_full)) < 0)) {
 			fprintf(stderr, "Invalid record %llu\n", i + 1);
 			err = 1;
 			free(path);
@@ -457,7 +514,8 @@ int main(int argc, char **argv)
 		switch (record.op) {
 		case SD_VFS_OP_CREATE:
 			if (record.new_path_len || record.data_len ||
-			    apply_create(old_full, record.mode) < 0)
+			    apply_create(old_full, record.mode, record.offset,
+					 record.size) < 0)
 				err = 1;
 			break;
 		case SD_VFS_OP_WRITE:
@@ -484,7 +542,8 @@ int main(int argc, char **argv)
 			break;
 		case SD_VFS_OP_MKDIR:
 			if (record.new_path_len || record.data_len ||
-			    apply_mkdir(old_full, record.mode) < 0)
+			    apply_mkdir(old_full, record.mode, record.offset,
+					record.size) < 0)
 				err = 1;
 			break;
 		case SD_VFS_OP_RMDIR:
@@ -495,6 +554,27 @@ int main(int argc, char **argv)
 		case SD_VFS_OP_RENAME:
 			if (!new_path || record.data_len ||
 			    apply_rename(old_full, new_full, record.flags) < 0)
+				err = 1;
+			break;
+		case SD_VFS_OP_LINK:
+			if (!new_path || record.data_len ||
+			    apply_link(old_full, new_full) < 0)
+				err = 1;
+			break;
+		case SD_VFS_OP_SYMLINK:
+			if (record.new_path_len ||
+			    apply_symlink(old_full, data, record.data_len,
+					  record.offset, record.size) < 0)
+				err = 1;
+			break;
+		case SD_VFS_OP_CHMOD:
+			if (record.new_path_len || record.data_len ||
+			    chmod(old_full, record.mode & 07777) < 0)
+				err = 1;
+			break;
+		case SD_VFS_OP_CHOWN:
+			if (record.new_path_len || record.data_len ||
+			    set_owner(old_full, record.offset, record.size) < 0)
 				err = 1;
 			break;
 		default:
