@@ -923,14 +923,14 @@ static bool initialize_unix_socket() {
 
     // listen to the incoming connections in different thread.
     // WARNING: current implementation assume a single client (xdn-proxy)
-    auto sock_listener = [&]() {
+    // The thread outlives this function, so it must not capture any locals.
+    auto sock_listener = []() {
 	bool is_waiting = true;
 	while (is_waiting) {
-	    unsigned int socket_len;
 	    int          conn_fd;
 	    logging(LOG_INFO, ">> waiting for a connection ...\n");
 
-	    conn_fd = accept(socket_fd, (struct sockaddr*)&address, &socket_len);
+	    conn_fd = accept(socket_fd, NULL, NULL);
 	    if (conn_fd == -1) {
 		logging(LOG_ERROR, "failed to accept a connection\n");
 		continue;
