@@ -1,0 +1,32 @@
+# Service latency and throughput with no recorder, eBPF, and fuselog.
+name: Recorder benchmark
+on:
+  push:
+    branches: ["recorder-bench"]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: xdn-cli/go.mod
+      - name: Build recorders
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm libelf-dev zlib1g-dev pkg-config libfuse3-dev libzstd-dev fuse3
+          make -C experiments/eBPF all
+          bash bin/build_xdn_fuselog.sh cpp
+          go build -o /tmp/closed_loop eval/closed_loop.go
+          docker pull -q fadhilkurnia/xdn-bookcatalog-nd
+      - name: Compare
+        run: |
+          lscpu | grep "Model name"
+          sudo python3 eval/recorder_bench.py 2
