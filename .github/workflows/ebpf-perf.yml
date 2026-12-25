@@ -1,0 +1,69 @@
+# One-off: full XDN benchmark, fuselog (base) vs eBPF (head), same code and machine.
+name: eBPF recorder benchmark
+on:
+  push:
+    branches: ["ebpf-perf"]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          java-version: "21"
+          distribution: "oracle"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: xdn-cli/go.mod
+      - name: Set up host
+        run: |
+          echo '{"userland-proxy": false}' | sudo tee /etc/docker/daemon.json > /dev/null
+          sudo systemctl restart docker
+          sudo apt-get update
+          sudo apt-get install -y clang llvm libelf-dev zlib1g-dev pkg-config libfuse3-dev libzstd-dev fuse3 sysbench fio rsync ant
+          sudo modprobe fuse
+          sudo sed -i 's/#user_allow_other/user_allow_other/g' /etc/fuse.conf
+          docker pull -q fadhilkurnia/xdn-bookcatalog
+          docker pull -q fadhilkurnia/xdn-bookcatalog-nd
+      - name: Build
+        run: ant jar && bash bin/build_xdn_cli.sh && bash bin/build_xdn_fuselog.sh cpp && bash bin/build_xdn_ebpf.sh
+      - name: Measure
+        run: |
+          mkdir -p results
+          pass() { # pass <base|head> <recorder> <round> [extra args]
+            side=$1; recorder=$2; round=$3; shift 3
+            # Loading BPF programs needs root, so both recorders run as root.
+            sudo env "PATH=$PATH" "JAVA_HOME=$JAVA_HOME" python3 eval/nightly_perf.py \
+              --repo . --recorder "$recorder" --label "${side}_r${round}" \
+              --out "results/${side}_r${round}.json" \
+              --tput-hint-file "results/hint_${side}.txt" "$@"
+          }
+          pass base FUSELOG 1 --with-instrumented
+          pass head EBPF 1 --with-instrumented
+          pass head EBPF 2
+          pass base FUSELOG 2
+      - name: Results
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import glob, json
+          for path in sorted(glob.glob("results/*.json")):
+              r = json.load(open(path))
+              for name, s in r["services"].items():
+                  low = s.get("low_load") or {}
+                  print("RESULT", json.dumps({
+                      "pass": r["label"], "service": name,
+                      "p50": low.get("p50_ms"), "p99": low.get("p99_ms"),
+                      "errors": low.get("errors"),
+                      "max_tput": (s.get("max_tput") or {}).get("achieved_rps"),
+                      "rows": s.get("replica_rows"),
+                      "stages": s.get("instrumented"), "error": s.get("error"),
+                      "log": s["cluster_log_tail"][-3000:] if "cluster_log_tail" in s else None}))
+          PY

@@ -44,7 +44,9 @@ import json
 import os
 import re
 import shlex
+import shutil
 import socket
+import sqlite3
 import statistics
 import subprocess
 import sys
@@ -67,6 +69,7 @@ ENTRY_URL = f"http://{ENTRY_HOST}:{ENTRY_PORT}{ENTRY_PATH}"
 # recorder (rsync forks a process per capture and dominated PB latency), and
 # /dev/shm keeps its snapshot/diff/apply I/O off the runner's disk.
 FUSELOG_BASE_DIR = "/dev/shm/xdn-perf/fuselog/"
+EBPF_BASE_DIR = "/dev/shm/xdn-perf/ebpf/"
 PBM_SAMPLES_LOG = "/tmp/pbm_samples.log"
 ERROR_OUTPUT_CHARS = 1500  # tail of a failed command kept in the result
 CLUSTER_LOG_CHARS = 20000  # tail of the cluster log kept in the raw artifact
@@ -106,8 +109,9 @@ SYNC=true
 NIO_MAX_PAYLOAD_SIZE=805306368
 INITIAL_STATE_VALIDATOR_CLASS=edu.umass.cs.xdn.XdnServiceInitialStateValidator
 INITIAL_STATE_NUM_REPLICAS_EXTRACTOR_CLASS=edu.umass.cs.xdn.XdnServiceNumReplicasExtractor
-XDN_PB_STATEDIFF_RECORDER_TYPE=FUSELOG
+XDN_PB_STATEDIFF_RECORDER_TYPE=RECORDER
 XDN_FUSELOG_BASE_DIR={FUSELOG_BASE_DIR}
+XDN_EBPF_BASE_DIR={EBPF_BASE_DIR}
 XDN_PB_ENABLE_NON_DETERMINISTIC_INIT=true
 REPLICATE_ALL=false
 EMULATE_UNREPLICATED=false
@@ -202,10 +206,12 @@ def wait_service_ready(service: str, timeout_s=120):
 class Cluster:
     """A loopback 1-RC + 3-AR cluster run from one checkout."""
 
-    def __init__(self, repo: Path):
+    def __init__(self, repo: Path, recorder: str = "FUSELOG"):
         self.repo = repo
+        self.recorder = recorder
         self.config = repo / LOCAL_CONFIG
-        self.config.write_text(CONFIG_TEXT)
+        self.config.write_text(CONFIG_TEXT.replace(
+            "RECORDER_TYPE=RECORDER", f"RECORDER_TYPE={recorder}"))
         self.gp = repo / "bin" / "gpServer.sh"
         self.xdn = repo / "bin" / "xdn"
         self.logfile = repo / "nightly_perf_cluster.log"
@@ -249,6 +255,29 @@ class Cluster:
             return self.logfile.read_text(errors="replace")[-CLUSTER_LOG_CHARS:]
         except OSError:
             return ""
+
+    def replica_rows(self, name: str) -> dict:
+        """Rows in each replica's SQLite copy, to check that no write was lost."""
+        base = Path(EBPF_BASE_DIR if self.recorder == "EBPF" else FUSELOG_BASE_DIR)
+        rows = {}
+        for db in sorted(base.glob(f"*/mnt/{name}/e*/**/*.db")):
+            node = db.relative_to(base).parts[0]
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    for suffix in ("", "-wal"):
+                        src = Path(f"{db}{suffix}")
+                        if src.exists():
+                            shutil.copy(src, Path(tmp) / f"copy.db{suffix}")
+                    conn = sqlite3.connect(Path(tmp) / "copy.db")
+                    tables = [t for (t,) in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                        " AND name NOT LIKE 'sqlite_%'")]
+                    rows[node] = {t: conn.execute(f'SELECT count(*) FROM "{t}"').fetchone()[0]
+                                  for t in tables}
+                    conn.close()
+            except (OSError, sqlite3.Error) as exc:
+                rows[node] = str(exc)
+        return rows
 
     def destroy(self, name: str):
         subprocess.run(
@@ -507,6 +536,10 @@ def quiet_phase(cluster: Cluster, gen: LoadGen, args, hints: dict) -> dict:
                     hint = svc.pop("tput_hint", None)
                     if hint:
                         hints[name] = hint
+                if not deterministic:
+                    time.sleep(10)  # let the backups apply the last diffs
+                    svc["replica_rows"] = cluster.replica_rows(name)
+                    log(f"replica rows {name} ({args.recorder}): {svc['replica_rows']}")
             except Exception as exc:  # a service failing must not kill the whole pass
                 log(f"WARNING: measuring {name} failed: {exc}")
                 svc["error"] = str(exc)
@@ -572,6 +605,8 @@ def main():
                              "the per-stage request-flow latency breakdown")
     parser.add_argument("--tput-hint-file", default=None,
                         help="File with 'service=rate' hints; updated after each ladder")
+    parser.add_argument("--recorder", choices=("FUSELOG", "EBPF"), default="FUSELOG",
+                        help="Primary-backup state-diff recorder")
     args = parser.parse_args()
 
     repo = Path(args.repo).resolve()
@@ -594,7 +629,7 @@ def main():
     }
     steal = runner_info.StealMeter()
 
-    cluster = Cluster(repo)
+    cluster = Cluster(repo, args.recorder)
     gen = LoadGen(repo)
     result["services"] = quiet_phase(cluster, gen, args, hints)
     if args.with_instrumented:
