@@ -190,6 +190,8 @@ jobs:
           mkdir -p results
           pass() { # pass <side> <round> [extra args]
             side=$1; round=$2; shift 2
+            # Temporary, to compare with and without: drop the condition before merging.
+            if [ "$side" = head ]; then set -- "$@" --fuselog-writeback; fi
             python3 head/eval/nightly_perf.py --repo "$side" \
               --label "${side}_r${round}" --out "results/${side}_r${round}.json" \
               --tput-hint-file "results/hint_${side}.txt" "$@"

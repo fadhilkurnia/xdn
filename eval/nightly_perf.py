@@ -87,6 +87,10 @@ PB_CAPACITY_JVM_ARGS = [
     f"-DPB_N_PARALLEL_WORKERS={os.cpu_count() or 4}",
 ]
 
+# Lets the kernel buffer the service's writes until it syncs, saving fuselog round
+# trips. Only for services that sync before replying, as bookcatalog's SQLite does.
+WRITEBACK_JVM_ARGS = ["-DFUSELOG_WRITEBACK_CACHE=true"]
+
 # Generated into the measured checkout at runtime (so baseline commits need no
 # new checked-in file). Exactly 3 ARs: the default replication factor is 3, so
 # every service is placed on ALL ARs and any frontend can serve the load --
@@ -480,12 +484,16 @@ def calibration_probe() -> dict:
 # ── measurement phases ───────────────────────────────────────────────────────
 
 
+def cluster_jvm_args(args) -> list:
+    return PB_CAPACITY_JVM_ARGS + (WRITEBACK_JVM_ARGS if args.fuselog_writeback else [])
+
+
 def quiet_phase(cluster: Cluster, gen: LoadGen, args, hints: dict) -> dict:
     """Default WARNING-level logging, no instrumentation: the gated numbers."""
     services = {}
     cluster.clean()
     try:
-        cluster.start(jvm_args=PB_CAPACITY_JVM_ARGS)
+        cluster.start(jvm_args=cluster_jvm_args(args))
         for name, image, deterministic in SERVICES:
             svc = {"image": image, "protocol": "paxos" if deterministic else "primary-backup"}
             try:
@@ -526,7 +534,7 @@ def instrumented_phase(cluster: Cluster, args) -> dict:
     cluster.clean()
     Path(PBM_SAMPLES_LOG).unlink(missing_ok=True)
     try:
-        cluster.start(jvm_args=INSTRUMENTATION_JVM_ARGS + PB_CAPACITY_JVM_ARGS)
+        cluster.start(jvm_args=INSTRUMENTATION_JVM_ARGS + cluster_jvm_args(args))
         for name, image, deterministic in SERVICES:
             flow = {}
             try:
@@ -567,6 +575,8 @@ def main():
     parser.add_argument("--tput-slo-ms", type=float, default=100.0)
     parser.add_argument("--tput-step-duration", type=int, default=20)
     parser.add_argument("--skip-tput", action="store_true")
+    parser.add_argument("--fuselog-writeback", action="store_true",
+                        help="Turn on fuselog's kernel write-back cache")
     parser.add_argument("--with-instrumented", action="store_true",
                         help="Add a second, instrumented cluster cycle recording "
                              "the per-stage request-flow latency breakdown")
