@@ -580,6 +580,7 @@ static int send_gathered_statediffs(int conn_fd) {
 	//    RENAME, so either action clears the whole set.
 	//  - UNLINK of a file that has other hard links (is_last_link == false):
 	//    the writes made through this path are visible through the others.
+	//    This also holds if the path is later reused and removed for good.
 	unordered_set<uint64_t> removed;
 	statediff_action* pruned = nullptr;
 	for (statediff_action* p = head; p; ) {
@@ -593,6 +594,7 @@ static int send_gathered_statediffs(int conn_fd) {
 		case SD_TYPE_UNLINK:
 		case SD_TYPE_RMDIR:
 		    if (p->is_last_link) removed.insert(p->fid);
+		    else removed.erase(p->fid);
 		    break;
 		case SD_TYPE_WRITE:
 		case SD_TYPE_TRUNCATE:

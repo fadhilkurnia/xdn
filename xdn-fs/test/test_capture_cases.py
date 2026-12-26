@@ -144,6 +144,17 @@ def case_unlink_open_file_with_other_link():
     expect(A / "g", b"new")
 
 
+def case_unlink_one_link_then_reuse_its_name():
+    put(A / "f", b"old")
+    os.link(A / "f", A / "g")
+    replicate()
+    put(A / "f", b"new")
+    os.unlink(A / "f")
+    put(A / "f", b"temporary")
+    os.unlink(A / "f")
+    expect(A / "g", b"new")
+
+
 def case_unlink_all_links():
     put(A / "f", b"old content")
     os.link(A / "f", A / "g")
