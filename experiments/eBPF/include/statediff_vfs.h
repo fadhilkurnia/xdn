@@ -3,6 +3,8 @@
 #define STATEDIFF_VFS_H
 
 #define STATEDIFF_VFS_NAME_LEN 256
+// Staging buffers in addition to one for each CPU.
+#define STATEDIFF_VFS_SPARE_SCRATCH 4
 #define STATEDIFF_VFS_MAX_WRITE_DATA_LEN (4 * 1024 * 1024)
 
 /*
@@ -25,9 +27,16 @@
 
 /*
  * A socket client sends 'g' and receives a little-endian 64-bit length followed
- * by a VFS1 batch. Zero means no mutations and UINT64_MAX means capture failed.
+ * by a VFS1 batch, or by a zstd frame that holds one if --compress is given.
+ * Zero means no mutations and UINT64_MAX means capture failed.
+ *
+ * 'c' discards the pending mutations and answers with a zero length. Use it when
+ * the backups get the current files some other way, such as rsync. Reading a
+ * batch with 'g' and throwing it away is not the same: later batches may hold
+ * only what changed since that one.
  */
 #define STATEDIFF_VFS_SOCKET_GET 'g'
+#define STATEDIFF_VFS_SOCKET_CLEAR 'c'
 #define STATEDIFF_VFS_SOCKET_ERROR_SIZE (~0ULL)
 
 #define SD_VFS_EVENT_F_TRUNCATED 0x0001
@@ -64,7 +73,42 @@ enum statediff_vfs_op {
 	// Internal as well. These settle a SD_VFS_EVENT_F_TENTATIVE event.
 	SD_VFS_OP_FALLOC_COMMIT = 15,
 	SD_VFS_OP_FALLOC_ABORT = 16,
+
+	// Serialized. LINK carries the existing name first, SYMLINK its target as
+	// data, CHMOD a mode, and CHOWN an owner (see below).
+	SD_VFS_OP_LINK = 17,
+	SD_VFS_OP_SYMLINK = 18,
+	SD_VFS_OP_CHMOD = 19,
+	SD_VFS_OP_CHOWN = 20,
+
+	/*
+	 * Internal. Bytes that did not come from a buffer the BPF side can read
+	 * (io_uring, splice, sendfile, copy_file_range, reflink), and a whole
+	 * file that got a name in the tree without ever being captured. The
+	 * recorder reads both back from the file.
+	 */
+	SD_VFS_OP_READBACK = 21,
+	SD_VFS_OP_IMPORT = 22,
+
+	// Internal. Forget what DIO_SUBMIT staged. A READBACK covers it.
+	SD_VFS_OP_DIO_DROP = 23,
 };
+
+/*
+ * CREATE, MKDIR, SYMLINK, and CHOWN records carry the uid in `offset` and the
+ * gid in `size`, fields that these operations do not use otherwise.
+ */
+
+/*
+ * Never serialized. LAST_LINK on an UNLINK event says that the file has no other
+ * name left, and on a RENAME event that this holds for the file it replaced.
+ * FOREIGN on a RENAME event says that the file came from outside the tree.
+ * NAME_GONE says that the file lost the name in the event but has another. The
+ * low bits of a RENAME are the flags of renameat2(2).
+ */
+#define SD_VFS_EVENT_F_NAME_GONE 0x10000000
+#define SD_VFS_EVENT_F_LAST_LINK 0x20000000
+#define SD_VFS_EVENT_F_FOREIGN 0x40000000
 
 /*
  * Filesystems whose write, truncate, create, and fallocate events are sent while

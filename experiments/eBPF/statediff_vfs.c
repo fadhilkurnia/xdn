@@ -24,8 +24,14 @@
 #include <bpf/bpf.h>
 #include <bpf/btf.h>
 #include <bpf/libbpf.h>
+#include <zstd.h>
+#include "known_bytes.h"
 #include "statediff_vfs.h"
 #include "statediff_vfs.skel.h"
+
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1U << 0)
+#endif
 
 #define KERNEL_MINORBITS 20
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
@@ -38,7 +44,7 @@ static volatile sig_atomic_t exiting;
 /*
  * Capture of writable-shared mmap content (SQLite's WAL-index/shm being the
  * motivating case). When on, each capture calls sync_file_range() on every
- * mmap'd file and pread()s the resulting writeback ranges out of the page
+ * mmap'd file and reads the resulting writeback ranges out of the page
  * cache. That is the only way those bytes are seen -- mmap stores never reach
  * a VFS write hook -- but it also puts a flush barrier plus a userspace read
  * on the capture path. Off by default because it costs real latency. Turn it
@@ -54,26 +60,57 @@ static int mmap_snapshot = 0;
  */
 static int lock_order = 1;
 
+// Drop changes to files that are deleted later in the same batch.
+static int prune = 1;
+
+// Send batches as zstd frames when that makes them smaller.
+static int compress_batches = 0;
+#define ZSTD_LEVEL 1
+
+// Memory for the content that lets a WRITE hold only the bytes that differ.
+static unsigned long coalesce_cache = 64UL << 20;
+
 // Ring buffer bytes. A small ring makes it easy to test what happens when full.
 static unsigned long ring_size = STATEDIFF_VFS_RING_SIZE;
 
-// Inode-to-path tables resolve kernel events within the tracked tree.
-struct dir_entry {
+// Inode-to-path hash tables resolve kernel events within the tracked tree.
+struct path_entry {
 	struct statediff_vfs_inode_key key;
 	char *path;
+	struct path_entry *next;
 };
 
-struct dir_table {
-	struct dir_entry *entries;
+struct path_table {
+	struct path_entry **buckets;
+	size_t bucket_count;
+	size_t count;
+};
+
+/*
+ * A part of a file that was changed in a way the BPF side has no bytes for. The
+ * bytes are read from the file when the batch is closed.
+ */
+struct dirty_range {
+	struct statediff_vfs_inode_key key;
+	unsigned long long offset;
+	unsigned long long size;
+};
+
+struct dirty_ranges {
+	struct dirty_range *entries;
 	size_t count;
 	size_t cap;
 };
+
+// Marks a dirty range that extends to the end of the file.
+#define TO_END_OF_FILE ULLONG_MAX
 
 // Batch records hold mutations until they are written or sent.
 struct batch_record {
 	unsigned long long seq;
 	unsigned int op;
 	unsigned int flags;
+	struct statediff_vfs_inode_key key;
 	unsigned long long offset;
 	unsigned long long size;
 	unsigned int mode;
@@ -84,6 +121,8 @@ struct batch_record {
 	// Set while the fallocate behind this record is still running.
 	int tentative;
 	unsigned long long cookie;
+	// An UNLINK that removed the only name of the file.
+	int last_link;
 };
 
 struct event_batch {
@@ -92,6 +131,8 @@ struct event_batch {
 	size_t cap;
 	size_t tentative_count;
 	unsigned long long next_seq;
+	// The first records are those of an earlier capture that was not sent.
+	size_t optimized;
 };
 
 // The capture socket serves incremental batches to one client.
@@ -125,6 +166,7 @@ struct dio_tentative {
 	unsigned long long submit_size;
 	unsigned long long completion_order;
 	long long completion_res;
+	struct statediff_vfs_inode_key key;
 	char *path;
 	int submit_done;
 	int completion_seen;
@@ -141,8 +183,13 @@ struct dio_table {
 
 // Runtime state owns path indexes, buffered mutations, and BPF map handles.
 struct runtime_state {
-	struct dir_table dirs;
-	struct dir_table files;
+	struct path_table dirs;
+	struct path_table files;
+	// Every known name of each file that has had more than one.
+	struct path_table links;
+	// What the backups have after the batches so far. NULL if switched off.
+	struct known_bytes *known;
+	struct dirty_ranges dirty;
 	struct event_batch batch;
 	struct dio_table dios;
 	int tracked_dirs_fd;
@@ -186,13 +233,29 @@ static void stat_to_key(const struct stat *st,
 	key->ino = (unsigned long long)st->st_ino;
 }
 
-static void free_dir_table(struct dir_table *t)
+static size_t path_bucket(const struct path_table *t,
+			  const struct statediff_vfs_inode_key *key)
+{
+	return ((key->ino ^ (key->dev << 40)) * 0x9E3779B97F4A7C15ULL >> 20) &
+	       (t->bucket_count - 1);
+}
+
+static void free_path_table(struct path_table *t)
 {
 	size_t i;
 
-	for (i = 0; i < t->count; i++)
-		free(t->entries[i].path);
-	free(t->entries);
+	for (i = 0; i < t->bucket_count; i++) {
+		struct path_entry *e = t->buckets[i];
+
+		while (e) {
+			struct path_entry *next = e->next;
+
+			free(e->path);
+			free(e);
+			e = next;
+		}
+	}
+	free(t->buckets);
 	memset(t, 0, sizeof(*t));
 }
 
@@ -215,16 +278,30 @@ static void reset_event_batch(struct event_batch *b)
 	b->next_seq = 1;
 }
 
-static int grow_dir_table(struct dir_table *t)
+static int grow_path_table(struct path_table *t)
 {
-	size_t new_cap = t->cap ? t->cap * 2 : 64;
-	struct dir_entry *entries;
+	struct path_table grown = {};
+	size_t i;
 
-	entries = realloc(t->entries, new_cap * sizeof(*entries));
-	if (!entries)
+	grown.bucket_count = t->bucket_count ? t->bucket_count * 2 : 256;
+	grown.count = t->count;
+	grown.buckets = calloc(grown.bucket_count, sizeof(*grown.buckets));
+	if (!grown.buckets)
 		return -1;
-	t->entries = entries;
-	t->cap = new_cap;
+	for (i = 0; i < t->bucket_count; i++) {
+		struct path_entry *e = t->buckets[i];
+
+		while (e) {
+			struct path_entry *next = e->next;
+			size_t bucket = path_bucket(&grown, &e->key);
+
+			e->next = grown.buckets[bucket];
+			grown.buckets[bucket] = e;
+			e = next;
+		}
+	}
+	free(t->buckets);
+	*t = grown;
 	return 0;
 }
 
@@ -256,6 +333,9 @@ static int grow_event_batch(struct event_batch *b)
  * contiguous, so this recovers both cases -- and, incidentally, any two
  * genuinely separate writes that happen to abut.
  */
+// Adjacent writes are merged up to this size, which replay can still take.
+#define MAX_MERGED_WRITE STATEDIFF_VFS_MAX_WRITE_DATA_LEN
+
 static int merge_into_prev_write(struct event_batch *b, const char *path,
 				 unsigned int flags, unsigned long long offset,
 				 unsigned long long size, const void *data,
@@ -270,6 +350,9 @@ static int merge_into_prev_write(struct event_batch *b, const char *path,
 	prev = &b->records[b->count - 1];
 	if (prev->op != SD_VFS_OP_WRITE)
 		return -1;
+	// An optimized record is final.
+	if (b->count == b->optimized)
+		return -1;
 	/*
 	 * A truncated record marks a segment the staging buffer could not hold
 	 * in full (see SD_VFS_EVENT_F_TRUNCATED). Its true end in the file is
@@ -278,6 +361,8 @@ static int merge_into_prev_write(struct event_batch *b, const char *path,
 	if (prev->flags & SD_VFS_EVENT_F_TRUNCATED)
 		return -1;
 	if (prev->offset + prev->size != offset)
+		return -1;
+	if (prev->data_len + (unsigned long long)data_len > MAX_MERGED_WRITE)
 		return -1;
 	if (strcmp(prev->path, path) != 0)
 		return -1;
@@ -300,6 +385,7 @@ static int merge_into_prev_write(struct event_batch *b, const char *path,
 }
 
 static int append_batch_record(struct runtime_state *rt, unsigned int op,
+			       const struct statediff_vfs_inode_key *key,
 			       const char *path, const char *new_path,
 			       unsigned int flags, unsigned long long offset,
 			       unsigned long long size, unsigned int mode,
@@ -320,6 +406,7 @@ static int append_batch_record(struct runtime_state *rt, unsigned int op,
 	memset(record, 0, sizeof(*record));
 	record->seq = rt->batch.next_seq++;
 	record->op = op;
+	record->key = *key;
 	record->flags = flags;
 	record->offset = offset;
 	record->size = size;
@@ -521,9 +608,24 @@ static struct dio_tentative *dio_find_completion_order(struct dio_table *t,
 	return NULL;
 }
 
+static struct path_entry *find_path(struct path_table *t,
+				    const struct statediff_vfs_inode_key *key)
+{
+	struct path_entry *e;
+
+	if (!t->bucket_count)
+		return NULL;
+	for (e = t->buckets[path_bucket(t, key)]; e; e = e->next) {
+		if (key_equal(&e->key, key))
+			return e;
+	}
+	return NULL;
+}
+
 // Append one fully paired write. The caller enforces completion order.
 static void dio_commit(struct runtime_state *rt, struct dio_tentative *e)
 {
+	struct path_entry *entry;
 	unsigned long long remaining;
 	size_t i;
 
@@ -538,6 +640,16 @@ static void dio_commit(struct runtime_state *rt, struct dio_tentative *e)
 	}
 	if (!e->path || e->completion_res <= 0)
 		return;
+	// The file may have been renamed or deleted since the completion.
+	entry = find_path(&rt->files, &e->key);
+	if (!entry)
+		return;
+	if (!entry->path[0]) {
+		fprintf(stderr, "No name is known for the target of a DIO write to %s\n",
+			e->path);
+		rt->batch_error = 1;
+		return;
+	}
 
 	remaining = (unsigned long long)e->completion_res;
 	for (i = 0; i < e->seg_count && remaining; i++) {
@@ -548,8 +660,9 @@ static void dio_commit(struct runtime_state *rt, struct dio_tentative *e)
 			n = (unsigned int)remaining;
 		if (!n)
 			continue;
-		if (append_batch_record(rt, SD_VFS_OP_WRITE, e->path, NULL,
-					s->flags, s->offset, n, 0, s->data, n) < 0) {
+		if (append_batch_record(rt, SD_VFS_OP_WRITE, &e->key,
+					entry->path, NULL, s->flags, s->offset, n,
+					0, s->data, n) < 0) {
 			fprintf(stderr,
 				"Failed to append DIO WRITE record for %s\n",
 				e->path);
@@ -614,7 +727,9 @@ static void dio_submit_done(struct runtime_state *rt,
 
 static void dio_note_completion(struct runtime_state *rt,
 				unsigned long long cookie,
-				long long res, const char *path)
+				long long res,
+				const struct statediff_vfs_inode_key *key,
+				const char *path)
 {
 	struct dio_tentative *e = dio_get_or_create(&rt->dios, cookie);
 
@@ -630,6 +745,7 @@ static void dio_note_completion(struct runtime_state *rt,
 	}
 	e->completion_seen = 1;
 	e->completion_res = res;
+	e->key = *key;
 	e->completion_order = rt->dios.next_completion_order++;
 	if (path) {
 		e->path = strdup(path);
@@ -650,11 +766,6 @@ static void dio_abort(struct runtime_state *rt, unsigned long long cookie)
 	e->aborted = 1;
 	e->submit_done = 1;
 	dio_flush_completed(rt);
-}
-
-static int write_all(FILE *fp, const void *buf, size_t len)
-{
-	return fwrite(buf, 1, len, fp) == len ? 0 : -1;
 }
 
 static int send_all(int fd, const void *buf, size_t len)
@@ -696,168 +807,212 @@ static unsigned long long batch_payload_size(const struct event_batch *b)
 	return size;
 }
 
-static void fill_batch_header(const struct event_batch *b,
-			      struct statediff_vfs_file_header *header)
+static char *put_bytes(char *out, const void *data, size_t len)
 {
-	memset(header, 0, sizeof(*header));
-	header->magic = STATEDIFF_VFS_MAGIC;
-	header->version = STATEDIFF_VFS_VERSION;
-	header->record_count = b->count;
-	header->payload_size = batch_payload_size(b);
+	if (len)
+		memcpy(out, data, len);
+	return out + len;
 }
 
-static int fill_record_header(const struct batch_record *record,
-			      struct statediff_vfs_record_header *entry,
-			      size_t *path_len, size_t *new_path_len)
+// Replace the encoded batch with a zstd frame, unless that would be larger.
+static int compress_encoded(char **buf, size_t *len)
 {
-	*path_len = strlen(record->path);
-	*new_path_len = record->new_path ? strlen(record->new_path) : 0;
-	if (*path_len > UINT32_MAX || *new_path_len > UINT32_MAX) {
-		errno = EOVERFLOW;
+	size_t bound = ZSTD_compressBound(*len);
+	char *out = malloc(bound);
+	size_t n;
+
+	if (!out)
+		return -1;
+	n = ZSTD_compress(out, bound, *buf, *len, ZSTD_LEVEL);
+	if (ZSTD_isError(n)) {
+		fprintf(stderr, "Failed to compress a batch: %s\n",
+			ZSTD_getErrorName(n));
+		free(out);
+		errno = EIO;
 		return -1;
 	}
+	if (n >= *len) {
+		free(out);
+		return 0;
+	}
+	free(*buf);
+	*buf = out;
+	*len = n;
+	return 0;
+}
 
-	memset(entry, 0, sizeof(*entry));
-	entry->seq = record->seq;
-	entry->op = record->op;
-	entry->flags = record->flags;
-	entry->offset = record->offset;
-	entry->size = record->size;
-	entry->mode = record->mode;
-	entry->path_len = (unsigned int)*path_len;
-	entry->new_path_len = (unsigned int)*new_path_len;
-	entry->data_len = record->data_len;
+static int encode_batch(const struct event_batch *b, char **buf, size_t *len)
+{
+	struct statediff_vfs_file_header header = {
+		.magic = STATEDIFF_VFS_MAGIC,
+		.version = STATEDIFF_VFS_VERSION,
+		.record_count = b->count,
+		.payload_size = batch_payload_size(b),
+	};
+	char *out;
+	size_t i;
+
+	*len = sizeof(header) + header.payload_size;
+	*buf = malloc(*len);
+	if (!*buf)
+		return -1;
+	out = put_bytes(*buf, &header, sizeof(header));
+	for (i = 0; i < b->count; i++) {
+		const struct batch_record *record = &b->records[i];
+		struct statediff_vfs_record_header entry = {
+			.seq = record->seq,
+			.op = record->op,
+			.flags = record->flags,
+			.offset = record->offset,
+			.size = record->size,
+			.mode = record->mode,
+			.path_len = (unsigned int)strlen(record->path),
+			.new_path_len = record->new_path ?
+				(unsigned int)strlen(record->new_path) : 0,
+			.data_len = record->data_len,
+		};
+
+		out = put_bytes(out, &entry, sizeof(entry));
+		out = put_bytes(out, record->path, entry.path_len);
+		out = put_bytes(out, record->new_path, entry.new_path_len);
+		out = put_bytes(out, record->data, record->data_len);
+	}
+	if (compress_batches && compress_encoded(buf, len) < 0) {
+		free(*buf);
+		return -1;
+	}
 	return 0;
 }
 
 static int send_batch(int fd, const struct event_batch *b)
 {
-	struct statediff_vfs_file_header header;
-	unsigned long long encoded_size;
 	uint64_t wire_size;
-	size_t i;
+	size_t len;
+	char *buf;
+	int err;
 
 	// Avoid proposing a header-only batch when no filesystem mutation occurred.
 	if (!b->count) {
 		wire_size = htole64(0);
 		return send_all(fd, &wire_size, sizeof(wire_size));
 	}
-
-	fill_batch_header(b, &header);
-	if (header.payload_size > ULLONG_MAX - sizeof(header)) {
-		errno = EOVERFLOW;
+	if (encode_batch(b, &buf, &len) < 0)
 		return -1;
-	}
-	encoded_size = sizeof(header) + header.payload_size;
-	wire_size = htole64(encoded_size);
-
-	if (send_all(fd, &wire_size, sizeof(wire_size)) < 0 ||
-	    send_all(fd, &header, sizeof(header)) < 0)
-		return -1;
-
-	for (i = 0; i < b->count; i++) {
-		const struct batch_record *record = &b->records[i];
-		struct statediff_vfs_record_header entry;
-		size_t path_len;
-		size_t new_path_len;
-
-		if (fill_record_header(record, &entry, &path_len,
-				       &new_path_len) < 0 ||
-		    send_all(fd, &entry, sizeof(entry)) < 0 ||
-		    send_all(fd, record->path, path_len) < 0)
-			return -1;
-		if (new_path_len &&
-		    send_all(fd, record->new_path, new_path_len) < 0)
-			return -1;
-		if (record->data_len &&
-		    send_all(fd, record->data, record->data_len) < 0)
-			return -1;
-	}
-	return 0;
+	wire_size = htole64(len);
+	err = send_all(fd, &wire_size, sizeof(wire_size)) < 0 ||
+	      send_all(fd, buf, len) < 0 ? -1 : 0;
+	free(buf);
+	return err;
 }
 
 static int write_batch_file(const struct event_batch *b, const char *path)
 {
-	struct statediff_vfs_file_header header;
+	size_t len;
+	char *buf;
 	FILE *fp;
-	size_t i;
+	int err;
 
+	if (encode_batch(b, &buf, &len) < 0)
+		return -1;
 	fp = fopen(path, "wb");
-	if (!fp)
+	if (!fp) {
+		free(buf);
 		return -1;
-
-	fill_batch_header(b, &header);
-
-	if (write_all(fp, &header, sizeof(header)) < 0)
-		goto err;
-
-	for (i = 0; i < b->count; i++) {
-		const struct batch_record *record = &b->records[i];
-		struct statediff_vfs_record_header entry;
-		size_t path_len;
-		size_t new_path_len;
-
-		if (fill_record_header(record, &entry, &path_len,
-				       &new_path_len) < 0)
-			goto err;
-
-		if (write_all(fp, &entry, sizeof(entry)) < 0 ||
-		    write_all(fp, record->path, path_len) < 0)
-			goto err;
-		if (new_path_len &&
-		    write_all(fp, record->new_path, new_path_len) < 0)
-			goto err;
-		if (record->data_len &&
-		    write_all(fp, record->data, record->data_len) < 0)
-			goto err;
 	}
+	err = fwrite(buf, 1, len, fp) == len ? 0 : -1;
+	free(buf);
+	if (fclose(fp) != 0)
+		err = -1;
+	if (err == 0)
+		printf("Wrote %zu VFS records to %s\n", b->count, path);
+	return err;
+}
 
-	if (fclose(fp) < 0)
+static int insert_path(struct path_table *t,
+		       const struct statediff_vfs_inode_key *key,
+		       const char *path)
+{
+	struct path_entry *entry;
+	size_t bucket;
+	char *copy;
+
+	copy = strdup(path);
+	if (!copy)
 		return -1;
-	printf("Wrote %zu VFS records to %s\n", b->count, path);
+	if (t->count >= t->bucket_count && grow_path_table(t) < 0)
+		goto err;
+	entry = malloc(sizeof(*entry));
+	if (!entry)
+		goto err;
+	bucket = path_bucket(t, key);
+	entry->key = *key;
+	entry->path = copy;
+	entry->next = t->buckets[bucket];
+	t->buckets[bucket] = entry;
+	t->count++;
 	return 0;
 
 err:
-	fclose(fp);
+	free(copy);
 	return -1;
 }
 
-static struct dir_entry *find_dir_entry(struct dir_table *t,
-					const struct statediff_vfs_inode_key *key)
+static int upsert_path(struct path_table *t,
+		       const struct statediff_vfs_inode_key *key,
+		       const char *path)
 {
-	size_t i;
-
-	for (i = 0; i < t->count; i++) {
-		if (key_equal(&t->entries[i].key, key))
-			return &t->entries[i];
-	}
-	return NULL;
-}
-
-static int upsert_dir_entry(struct dir_table *t,
-			    const struct statediff_vfs_inode_key *key,
-			    const char *path)
-{
-	struct dir_entry *entry;
+	struct path_entry *entry;
 	char *copy;
 
 	if (key_is_zero(key))
 		return -1;
-	entry = find_dir_entry(t, key);
-	if (!entry) {
-		if (t->count == t->cap && grow_dir_table(t) < 0)
-			return -1;
-		entry = &t->entries[t->count++];
-		memset(entry, 0, sizeof(*entry));
-		entry->key = *key;
-	}
-
+	entry = find_path(t, key);
+	if (!entry)
+		return insert_path(t, key, path);
+	if (strcmp(entry->path, path) == 0)
+		return 0;
 	copy = strdup(path);
 	if (!copy)
 		return -1;
 	free(entry->path);
 	entry->path = copy;
 	return 0;
+}
+
+// Find one name of a file in a table that can hold several for each file.
+static struct path_entry *find_name(struct path_table *t,
+				    const struct statediff_vfs_inode_key *key,
+				    const char *path)
+{
+	struct path_entry *e = find_path(t, key);
+
+	while (e && !(key_equal(&e->key, key) && strcmp(e->path, path) == 0))
+		e = e->next;
+	return e;
+}
+
+// Remove one name of a file, or all of them if `path` is NULL.
+static void remove_names(struct path_table *t,
+			 const struct statediff_vfs_inode_key *key,
+			 const char *path)
+{
+	struct path_entry **link;
+
+	if (!t->bucket_count)
+		return;
+	for (link = &t->buckets[path_bucket(t, key)]; *link;) {
+		struct path_entry *e = *link;
+
+		if (!key_equal(&e->key, key) ||
+		    (path && strcmp(e->path, path) != 0)) {
+			link = &e->next;
+			continue;
+		}
+		*link = e->next;
+		free(e->path);
+		free(e);
+		t->count--;
+	}
 }
 
 static int path_is_child_or_same(const char *path, const char *prefix)
@@ -912,42 +1067,42 @@ static int replace_prefix(char **path, const char *old_prefix,
  * Leaving the map to the BPF side can only over-track, which costs extra
  * events; under-tracking corrupts the batch silently.
  */
-static int remove_dir_subtree(struct runtime_state *rt, const char *prefix)
+static void remove_subtree(struct path_table *t, const char *prefix)
 {
-	size_t i = 0;
+	size_t i;
 
-	while (i < rt->dirs.count) {
-		if (!path_is_child_or_same(rt->dirs.entries[i].path, prefix)) {
-			i++;
-			continue;
+	for (i = 0; i < t->bucket_count; i++) {
+		struct path_entry **link = &t->buckets[i];
+
+		while (*link) {
+			struct path_entry *e = *link;
+
+			if (!path_is_child_or_same(e->path, prefix)) {
+				link = &e->next;
+				continue;
+			}
+			*link = e->next;
+			free(e->path);
+			free(e);
+			t->count--;
 		}
-		free(rt->dirs.entries[i].path);
-		if (i + 1 < rt->dirs.count)
-			rt->dirs.entries[i] = rt->dirs.entries[rt->dirs.count - 1];
-		rt->dirs.count--;
 	}
-	return 0;
 }
 
 // A directory rename moves every descendant path at once, so rewrite the
 // cached prefix in place and later events under the subtree still resolve.
-static int move_dir_subtree(struct runtime_state *rt,
-			    const struct statediff_vfs_inode_key *key,
-			    const char *old_path, const char *new_path)
+static int move_subtree(struct path_table *t, const char *old_path,
+			const char *new_path)
 {
+	struct path_entry *e;
 	size_t i;
 
-	if (upsert_dir_entry(&rt->dirs, key, new_path) < 0)
-		return -1;
-
-	for (i = 0; i < rt->dirs.count; i++) {
-		if (key_equal(&rt->dirs.entries[i].key, key))
-			continue;
-		if (!path_is_child_or_same(rt->dirs.entries[i].path, old_path))
-			continue;
-		if (replace_prefix(&rt->dirs.entries[i].path, old_path,
-				   new_path) < 0)
-			return -1;
+	for (i = 0; i < t->bucket_count; i++) {
+		for (e = t->buckets[i]; e; e = e->next) {
+			if (path_is_child_or_same(e->path, old_path) &&
+			    replace_prefix(&e->path, old_path, new_path) < 0)
+				return -1;
+		}
 	}
 	return 0;
 }
@@ -983,10 +1138,10 @@ static int resolve_event_path(struct runtime_state *rt,
 			      const struct statediff_vfs_inode_key *parent,
 			      const char *name, char *out, size_t out_size)
 {
-	struct dir_entry *entry;
+	struct path_entry *entry;
 	int n;
 
-	entry = find_dir_entry(&rt->dirs, parent);
+	entry = find_path(&rt->dirs, parent);
 	if (!entry) {
 		/*
 		 * Records under an unresolvable parent are skipped by every
@@ -1054,7 +1209,7 @@ static int seed_dir(struct runtime_state *rt, const char *abs_path,
 	stat_to_key(&st, &key);
 	if (bpf_map_update_elem(rt->tracked_dirs_fd, &key, &tracked, BPF_ANY) < 0)
 		return -1;
-	if (upsert_dir_entry(&rt->dirs, &key, rel_path) < 0)
+	if (upsert_path(&rt->dirs, &key, rel_path) < 0)
 		return -1;
 
 	dir = opendir(abs_path);
@@ -1079,9 +1234,15 @@ static int seed_dir(struct runtime_state *rt, const char *abs_path,
 			rc = -1;
 			break;
 		}
-		if (!S_ISDIR(st.st_mode))
-			continue;
 		stat_to_key(&st, &child_key);
+		if (!S_ISDIR(st.st_mode)) {
+			if (st.st_nlink > 1 &&
+			    insert_path(&rt->links, &child_key, child_rel) < 0) {
+				rc = -1;
+				break;
+			}
+			continue;
+		}
 		if (child_key.dev != key.dev)
 			warn_if_unordered_fs(child_abs);
 		if (seed_dir(rt, child_abs, child_rel) < 0) {
@@ -1095,65 +1256,147 @@ static int seed_dir(struct runtime_state *rt, const char *abs_path,
 	return rc;
 }
 
-/*
- * Read [offset, offset+size) of a regular file straight from the page cache and
- * append it as a WRITE record. mmap(MAP_SHARED) stores land in the same page-
- * cache pages pread() reads, so the bytes are coherent without any flush. These
- * records are appended at capture time, i.e. after the request's VFS records, so
- * on replay they overwrite whatever the (invisible-write) file held before.
- */
-static int snapshot_range(struct runtime_state *rt, const char *rel_path,
-			  unsigned long long offset, unsigned long long size)
+static int add_dirty_range(struct dirty_ranges *t,
+			   const struct statediff_vfs_inode_key *key,
+			   unsigned long long offset, unsigned long long size)
 {
+	struct dirty_range *prev;
+
+	if (size > TO_END_OF_FILE - offset)
+		size = TO_END_OF_FILE - offset;
+	// Sequential copies and page writeback report one piece after another.
+	prev = t->count ? &t->entries[t->count - 1] : NULL;
+	if (prev && key_equal(&prev->key, key) && offset >= prev->offset &&
+	    offset <= prev->offset + prev->size) {
+		if (offset + size > prev->offset + prev->size)
+			prev->size = offset + size - prev->offset;
+		return 0;
+	}
+	if (t->count == t->cap) {
+		size_t new_cap = t->cap ? t->cap * 2 : 64;
+		struct dirty_range *entries =
+			realloc(t->entries, new_cap * sizeof(*entries));
+
+		if (!entries)
+			return -1;
+		t->entries = entries;
+		t->cap = new_cap;
+	}
+	t->entries[t->count++] = (struct dirty_range){
+		.key = *key, .offset = offset, .size = size };
+	return 0;
+}
+
+static int compare_dirty_ranges(const void *a, const void *b)
+{
+	const struct dirty_range *x = a, *y = b;
+
+	if (x->key.dev != y->key.dev)
+		return x->key.dev < y->key.dev ? -1 : 1;
+	if (x->key.ino != y->key.ino)
+		return x->key.ino < y->key.ino ? -1 : 1;
+	return x->offset < y->offset ? -1 : x->offset > y->offset;
+}
+
+// Sort the ranges and merge those that overlap, so no byte is read twice.
+static void merge_dirty_ranges(struct dirty_ranges *t)
+{
+	size_t kept = 0;
+	size_t i;
+
+	if (t->count < 2)
+		return;
+	qsort(t->entries, t->count, sizeof(*t->entries), compare_dirty_ranges);
+	for (i = 1; i < t->count; i++) {
+		struct dirty_range *last = &t->entries[kept];
+		struct dirty_range *cur = &t->entries[i];
+
+		if (key_equal(&last->key, &cur->key) &&
+		    cur->offset <= last->offset + last->size) {
+			if (cur->offset + cur->size > last->offset + last->size)
+				last->size = cur->offset + cur->size -
+					     last->offset;
+			continue;
+		}
+		t->entries[++kept] = *cur;
+	}
+	t->count = kept + 1;
+}
+
+/*
+ * Append the current bytes of a dirty range as WRITE records. Returns 1 if the
+ * file is no longer at the path we know, which means that events are waiting
+ * that say where it went.
+ *
+ * The records go to the end of the batch. That is right because the bytes are
+ * read after everything before them has happened. They can also hold a later
+ * write whose event is still in the ring buffer. The next batch then repeats it.
+ */
+static int read_back(struct runtime_state *rt, const struct dirty_range *range)
+{
+	struct path_entry *entry = find_path(&rt->files, &range->key);
+	struct statediff_vfs_inode_key key;
+	unsigned long long done = 0;
 	char abs_path[PATH_MAX];
+	struct stat st;
 	char *buf;
-	size_t got = 0;
+	int err = -1;
 	int fd;
 
-	if (!size || size > STATEDIFF_VFS_MAX_WRITE_DATA_LEN)
+	// Deleted or moved out of the tree since.
+	if (!entry)
 		return 0;
-	if (join_abs(rt->root, rel_path, abs_path, sizeof(abs_path)) < 0)
+	if (!entry->path[0]) {
+		errno = ESTALE;
 		return -1;
-
-	fd = open(abs_path, O_RDONLY | O_CLOEXEC);
-	if (fd < 0) {
-		// The file may disappear while the snapshot is being created.
-		return errno == ENOENT ? 0 : -1;
+	}
+	if (join_abs(rt->root, entry->path, abs_path, sizeof(abs_path)) < 0)
+		return -1;
+	fd = open(abs_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+	if (fd < 0)
+		return errno == ENOENT || errno == ENOTDIR || errno == ELOOP ?
+			1 : -1;
+	if (fstat(fd, &st) < 0) {
+		close(fd);
+		return -1;
+	}
+	stat_to_key(&st, &key);
+	if (!key_equal(&key, &range->key)) {
+		close(fd);
+		return 1;
 	}
 
-	buf = malloc(size);
+	buf = malloc(STATEDIFF_VFS_MAX_WRITE_DATA_LEN);
 	if (!buf) {
 		close(fd);
 		return -1;
 	}
+	while (done < range->size) {
+		unsigned long long left = range->size - done;
+		size_t want = left < STATEDIFF_VFS_MAX_WRITE_DATA_LEN ?
+			(size_t)left : STATEDIFF_VFS_MAX_WRITE_DATA_LEN;
+		ssize_t n = pread(fd, buf, want, (off_t)(range->offset + done));
 
-	while (got < size) {
-		ssize_t n = pread(fd, buf + got, size - got,
-				  (off_t)(offset + got));
-
-		if (n < 0) {
-			if (errno == EINTR)
-				continue;
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n < 0)
+			goto out;
+		// The file may have been truncated since.
+		if (n == 0)
 			break;
-		}
-		if (n == 0) {
-			// A writeback range can extend beyond the current file size.
-			break;
-		}
-		got += (size_t)n;
+		if (append_batch_record(rt, SD_VFS_OP_WRITE, &range->key,
+					entry->path, NULL, 0,
+					range->offset + done,
+					(unsigned long long)n, 0, buf,
+					(unsigned int)n) < 0)
+			goto out;
+		done += (unsigned long long)n;
 	}
-
-	if (got && append_batch_record(rt, SD_VFS_OP_WRITE, rel_path, NULL, 0,
-				       offset, (unsigned long long)got, 0, buf,
-				       (unsigned int)got) < 0) {
-		fprintf(stderr, "Failed to append mmap WRITE record for %s\n",
-			rel_path);
-		rt->batch_error = 1;
-	}
-
+	err = 0;
+out:
 	free(buf);
 	close(fd);
-	return 0;
+	return err;
 }
 
 /*
@@ -1173,28 +1416,250 @@ static int snapshot_mmap_files(struct runtime_state *rt, int mmap_files_fd)
 	while (bpf_map_get_next_key(mmap_files_fd, first ? NULL : &cur,
 				    &next) == 0) {
 		char abs_path[PATH_MAX];
-		struct dir_entry *entry;
+		struct path_entry *entry;
 		int fd;
 
 		first = 0;
 		cur = next;
 
-		entry = find_dir_entry(&rt->files, &cur);
+		// Deleted or moved out of the tree.
+		entry = find_path(&rt->files, &cur);
 		if (!entry)
 			continue;
+		if (!entry->path[0]) {
+			errno = ESTALE;
+			return -1;
+		}
 		if (join_abs(rt->root, entry->path, abs_path,
 			     sizeof(abs_path)) < 0)
-			continue;
+			return -1;
 		fd = open(abs_path, O_RDONLY | O_CLOEXEC);
-		if (fd < 0)
-			continue;
-		sync_file_range(fd, 0, 0,
-				SYNC_FILE_RANGE_WAIT_BEFORE |
-				SYNC_FILE_RANGE_WRITE |
-				SYNC_FILE_RANGE_WAIT_AFTER);
+		if (fd < 0) {
+			if (errno == ENOENT || errno == ENOTDIR)
+				continue;
+			return -1;
+		}
+		if (sync_file_range(fd, 0, 0,
+				    SYNC_FILE_RANGE_WAIT_BEFORE |
+				    SYNC_FILE_RANGE_WRITE |
+				    SYNC_FILE_RANGE_WAIT_AFTER) < 0) {
+			close(fd);
+			return -1;
+		}
 		close(fd);
 	}
 	return 0;
+}
+
+// Append the record of an event, and fail the batch if that is not possible.
+static int record(struct runtime_state *rt, const struct statediff_vfs_event *e,
+		  const char *path, const char *new_path, unsigned int flags)
+{
+	if (append_batch_record(rt, e->op, &e->object, path, new_path, flags,
+				e->offset, e->size, e->mode, e->data,
+				e->data_len) == 0)
+		return 0;
+	fprintf(stderr, "Failed to record operation %u on %s\n", e->op, path);
+	rt->batch_error = 1;
+	return -1;
+}
+
+static void learn_file(struct runtime_state *rt,
+		       const struct statediff_vfs_inode_key *key,
+		       const char *path)
+{
+	if (!key_is_zero(key) && upsert_path(&rt->files, key, path) < 0)
+		rt->batch_error = 1;
+}
+
+static void learn_name(struct runtime_state *rt,
+		       const struct statediff_vfs_inode_key *key,
+		       const char *path)
+{
+	if (!find_name(&rt->links, key, path) &&
+	    insert_path(&rt->links, key, path) < 0)
+		rt->batch_error = 1;
+}
+
+/*
+ * A name was removed. Go on with another one if the file has any that is known.
+ * Otherwise the entry stays with an empty path, and needing the path fails the
+ * batch, unless the file is gone altogether.
+ */
+static void forget_name(struct runtime_state *rt,
+			const struct statediff_vfs_inode_key *key,
+			const char *path, int last_link)
+{
+	struct path_entry *entry = find_path(&rt->files, key);
+	struct path_entry *other;
+
+	remove_names(&rt->links, key, last_link ? NULL : path);
+	if (!entry)
+		return;
+	if (last_link) {
+		remove_names(&rt->files, key, NULL);
+		return;
+	}
+	if (strcmp(entry->path, path) != 0)
+		return;
+	other = find_path(&rt->links, key);
+	if (upsert_path(&rt->files, key, other ? other->path : "") < 0)
+		rt->batch_error = 1;
+}
+
+/*
+ * The name in an event about an inode can be out of date. A file that has several
+ * can be reached by one that was just removed, and a directory is renamed without
+ * a lock that would keep a chmod() of it in order. What is known here follows the
+ * order of the events, so it decides. Returns -1 if the inode has no known name.
+ */
+static int correct_event_path(struct runtime_state *rt,
+			      const struct statediff_vfs_event *e, char *path,
+			      size_t path_size)
+{
+	struct path_entry *entry;
+
+	if (S_ISDIR(e->mode) &&
+	    (e->op == SD_VFS_OP_CHMOD || e->op == SD_VFS_OP_CHOWN)) {
+		entry = find_path(&rt->dirs, &e->object);
+	} else {
+		entry = find_path(&rt->links, &e->object);
+		if (!(e->flags & SD_VFS_EVENT_F_NAME_GONE) &&
+		    (!entry || find_name(&rt->links, &e->object, path)))
+			return 0;
+		if (!entry)
+			entry = find_path(&rt->files, &e->object);
+	}
+	if (!entry || !entry->path[0])
+		return -1;
+	return snprintf(path, path_size, "%s", entry->path) < (int)path_size ?
+		0 : -1;
+}
+
+/*
+ * A file entered the tree with content that was never captured. Start from an
+ * empty file, since the name may have belonged to another one, and read the
+ * content when the batch is closed.
+ */
+static void import_file(struct runtime_state *rt,
+			const struct statediff_vfs_event *e, const char *path)
+{
+	struct path_entry *entry = find_path(&rt->links, &e->object);
+
+	// It may have entered under a second name.
+	if (!entry)
+		entry = find_path(&rt->files, &e->object);
+	if (entry && entry->path[0] && strcmp(entry->path, path) != 0) {
+		char known[PATH_MAX];
+
+		snprintf(known, sizeof(known), "%s", entry->path);
+		if (append_batch_record(rt, SD_VFS_OP_UNLINK, &e->object, path,
+					NULL, 0, 0, 0, 0, NULL, 0) < 0 ||
+		    append_batch_record(rt, SD_VFS_OP_LINK, &e->object, known,
+					path, 0, 0, 0, 0, NULL, 0) < 0)
+			rt->batch_error = 1;
+		learn_name(rt, &e->object, known);
+		learn_name(rt, &e->object, path);
+		return;
+	}
+	if (append_batch_record(rt, SD_VFS_OP_UNLINK, &e->object, path, NULL, 0,
+				0, 0, 0, NULL, 0) < 0 ||
+	    append_batch_record(rt, SD_VFS_OP_CREATE, &e->object, path, NULL, 0,
+				e->offset, e->size, e->mode, NULL, 0) < 0 ||
+	    add_dirty_range(&rt->dirty, &e->object, 0, TO_END_OF_FILE) < 0) {
+		fprintf(stderr, "Failed to import %s\n", path);
+		rt->batch_error = 1;
+	}
+	learn_file(rt, &e->object, path);
+}
+
+static void handle_rename(struct runtime_state *rt,
+			  const struct statediff_vfs_event *e)
+{
+	unsigned int flags = e->flags & ~(SD_VFS_EVENT_F_FOREIGN |
+					  SD_VFS_EVENT_F_LAST_LINK);
+	char old_path[PATH_MAX];
+	char new_path[PATH_MAX];
+	int from_tree = !(e->flags & SD_VFS_EVENT_F_FOREIGN) &&
+			resolve_event_path(rt, &e->parent, e->name, old_path,
+					   sizeof(old_path)) == 0;
+	int to_tree = find_path(&rt->dirs, &e->new_parent) &&
+		      resolve_event_path(rt, &e->new_parent, e->new_name,
+					 new_path, sizeof(new_path)) == 0;
+
+	// Exchanging two names, or leaving a whiteout behind.
+	if ((from_tree || to_tree) && (flags & ~RENAME_NOREPLACE)) {
+		fprintf(stderr, "Cannot capture a rename with flags 0x%x\n",
+			flags);
+		rt->batch_error = 1;
+		return;
+	}
+	// Renaming one link of a file over another one does nothing.
+	if (key_equal(&e->object, &e->new_object))
+		return;
+	if (to_tree)
+		forget_name(rt, &e->new_object, new_path,
+			    e->flags & SD_VFS_EVENT_F_LAST_LINK);
+
+	if (from_tree && to_tree) {
+		if (append_batch_record(rt, SD_VFS_OP_RENAME, &e->object,
+					old_path, new_path, flags, 0, 0, 0,
+					NULL, 0) < 0 ||
+		    (e->is_dir &&
+		     (move_subtree(&rt->dirs, old_path, new_path) < 0 ||
+		      move_subtree(&rt->files, old_path, new_path) < 0))) {
+			fprintf(stderr, "Failed to record a rename to %s\n",
+				new_path);
+			rt->batch_error = 1;
+		}
+		if (e->is_dir) {
+			if (move_subtree(&rt->links, old_path, new_path) < 0)
+				rt->batch_error = 1;
+			return;
+		}
+		if (find_name(&rt->links, &e->object, old_path)) {
+			remove_names(&rt->links, &e->object, old_path);
+			learn_name(rt, &e->object, new_path);
+		}
+		learn_file(rt, &e->object, new_path);
+	} else if (from_tree && e->is_dir) {
+		// Replay could only remove the directory if it were empty.
+		fprintf(stderr,
+			"Cannot capture directory %s being moved out of the tree\n",
+			old_path);
+		rt->batch_error = 1;
+	} else if (from_tree) {
+		if (append_batch_record(rt, SD_VFS_OP_UNLINK, &e->object,
+					old_path, NULL, 0, 0, 0, 0, NULL,
+					0) < 0)
+			rt->batch_error = 1;
+		forget_name(rt, &e->object, old_path,
+			    !find_path(&rt->links, &e->object));
+	} else if (to_tree && (e->mode & S_IFMT) == S_IFREG) {
+		import_file(rt, e, new_path);
+	} else if (to_tree) {
+		fprintf(stderr,
+			"Cannot capture %s, which was moved into the tree\n",
+			new_path);
+		rt->batch_error = 1;
+	}
+}
+
+// A folio of a mapped file is being flushed, so its bytes may have changed.
+static void handle_writeback(struct runtime_state *rt,
+			     const struct statediff_vfs_event *e)
+{
+	struct path_entry *entry = find_path(&rt->files, &e->object);
+
+	if (entry && entry->path[0]) {
+		if (add_dirty_range(&rt->dirty, &e->object, e->offset,
+				    e->size) < 0)
+			rt->batch_error = 1;
+		return;
+	}
+	fprintf(stderr, "Mapped file %llu:%llu changed, but its path is unknown\n",
+		e->object.dev, e->object.ino);
+	rt->batch_error = 1;
 }
 
 // Ring-buffer callback. Validate the event's declared lengths against what the
@@ -1203,12 +1668,11 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 {
 	struct runtime_state *rt = ctx;
 	const struct statediff_vfs_event *e = data;
-	char old_path[PATH_MAX];
-	char new_path[PATH_MAX];
-	int path_rc;
-	int old_rc;
-	int new_rc;
+	const struct statediff_vfs_inode_key *key = &e->object;
+	char path[PATH_MAX] = "";
+	unsigned int flags;
 	size_t expected_sz;
+	int in_tree;
 
 	if (data_sz < STATEDIFF_VFS_EVENT_HEADER_LEN)
 		return 0;
@@ -1228,190 +1692,22 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 		return 0;
 	}
 
-	old_path[0] = '\0';
-	new_path[0] = '\0';
-
+	// Events that name no file.
 	switch (e->op) {
-	case SD_VFS_OP_CREATE:
-		path_rc = resolve_event_path(rt, &e->parent, e->name, old_path,
-					     sizeof(old_path));
-		if (path_rc == 0 &&
-		    append_batch_record(rt, e->op, old_path, NULL, 0, 0, 0,
-					e->mode, NULL, 0) < 0) {
-			fprintf(stderr, "Failed to append CREATE record\n");
-			rt->batch_error = 1;
-		}
-		if (path_rc == 0 && !key_is_zero(&e->object))
-			upsert_dir_entry(&rt->files, &e->object, old_path);
-		break;
-	case SD_VFS_OP_WRITE:
-		path_rc = resolve_event_path(rt, &e->parent, e->name, old_path,
-					     sizeof(old_path));
-		if (path_rc == 0) {
-			if (!e->data_len || e->data_len != e->size ||
-			    e->data_len > STATEDIFF_VFS_MAX_WRITE_DATA_LEN) {
-				fprintf(stderr,
-					"Invalid WRITE payload from BPF for %s: size=%llu data_len=%u\n",
-					old_path, e->size, e->data_len);
-				rt->batch_error = 1;
-			} else if (append_batch_record(rt, e->op, old_path, NULL,
-					       e->flags, e->offset, e->size, 0,
-					       e->data, e->data_len) < 0) {
-				fprintf(stderr, "Failed to append WRITE record\n");
-				rt->batch_error = 1;
-			}
-			if (e->flags & SD_VFS_EVENT_F_TRUNCATED) {
-				fprintf(stderr,
-					"WRITE for %s exceeded BPF capture limits at offset %llu\n",
-					old_path, e->offset);
-				rt->batch_error = 1;
-			}
-			if (!key_is_zero(&e->object))
-				upsert_dir_entry(&rt->files, &e->object, old_path);
-		}
-		break;
-	case SD_VFS_OP_TRUNCATE:
-		path_rc = resolve_event_path(rt, &e->parent, e->name, old_path,
-					     sizeof(old_path));
-		if (path_rc != 0)
-			break;
-		if (append_batch_record(rt, e->op, old_path, NULL, 0, 0,
-					e->size, 0, NULL, 0) < 0) {
-			fprintf(stderr, "Failed to append TRUNCATE record\n");
-			rt->batch_error = 1;
-		} else if (e->flags & SD_VFS_EVENT_F_TENTATIVE) {
-			mark_last_tentative(&rt->batch, e->cookie);
-		}
-		break;
-	case SD_VFS_OP_ZERO_RANGE:
-		path_rc = resolve_event_path(rt, &e->parent, e->name, old_path,
-					     sizeof(old_path));
-		if (path_rc == 0) {
-			unsigned int tentative =
-				e->flags & SD_VFS_EVENT_F_TENTATIVE;
-			unsigned int flags =
-				e->flags & ~SD_VFS_EVENT_F_TENTATIVE;
-
-			if (e->data_len || !e->size ||
-			    (flags & ~SD_VFS_ZERO_RANGE_F_KEEP_SIZE)) {
-				fprintf(stderr,
-					"Invalid ZERO_RANGE event for %s: offset=%llu size=%llu flags=0x%x data_len=%u\n",
-					old_path, e->offset, e->size, e->flags,
-					e->data_len);
-				rt->batch_error = 1;
-			} else if (append_batch_record(rt, e->op, old_path, NULL,
-						       flags, e->offset,
-						       e->size, 0, NULL, 0) < 0) {
-				fprintf(stderr, "Failed to append ZERO_RANGE record\n");
-				rt->batch_error = 1;
-			} else if (tentative) {
-				mark_last_tentative(&rt->batch, e->cookie);
-			}
-			if (!key_is_zero(&e->object))
-				upsert_dir_entry(&rt->files, &e->object, old_path);
-		}
-		break;
 	case SD_VFS_OP_FALLOC_COMMIT:
 		settle_tentative(&rt->batch, e->cookie, 1);
-		break;
+		return 0;
 	case SD_VFS_OP_FALLOC_ABORT:
 		settle_tentative(&rt->batch, e->cookie, 0);
-		break;
-	case SD_VFS_OP_UNLINK:
-		path_rc = resolve_event_path(rt, &e->parent, e->name, old_path,
-					     sizeof(old_path));
-		if (path_rc == 0 &&
-		    append_batch_record(rt, e->op, old_path, NULL, 0, 0, 0, 0,
-					NULL, 0) < 0) {
-			fprintf(stderr, "Failed to append UNLINK record\n");
-			rt->batch_error = 1;
-		}
-		break;
-	case SD_VFS_OP_MKDIR:
-		path_rc = resolve_event_path(rt, &e->parent, e->name, old_path,
-					     sizeof(old_path));
-		if (path_rc == 0 &&
-		    append_batch_record(rt, e->op, old_path, NULL, 0, 0, 0,
-					e->mode, NULL, 0) < 0) {
-			fprintf(stderr, "Failed to append MKDIR record\n");
-			rt->batch_error = 1;
-		}
-		if (!key_is_zero(&e->object))
-			upsert_dir_entry(&rt->dirs, &e->object, old_path);
-		break;
-	case SD_VFS_OP_RMDIR:
-		path_rc = resolve_event_path(rt, &e->parent, e->name, old_path,
-					     sizeof(old_path));
-		if (path_rc == 0 &&
-		    append_batch_record(rt, e->op, old_path, NULL, 0, 0, 0, 0,
-					NULL, 0) < 0) {
-			fprintf(stderr, "Failed to append RMDIR record\n");
-			rt->batch_error = 1;
-		}
-		remove_dir_subtree(rt, old_path);
-		break;
+		return 0;
 	case SD_VFS_OP_RENAME:
-		old_rc = resolve_event_path(rt, &e->parent, e->name, old_path,
-					    sizeof(old_path));
-		new_rc = resolve_event_path(rt, &e->new_parent, e->new_name,
-					    new_path, sizeof(new_path));
-		if (old_rc == 0 && new_rc == 0) {
-			if (append_batch_record(rt, e->op, old_path, new_path,
-						e->flags, 0, 0, 0, NULL, 0) < 0) {
-				fprintf(stderr, "Failed to append RENAME record\n");
-				rt->batch_error = 1;
-			}
-		} else if (old_rc == 0) {
-			if (append_batch_record(rt, SD_VFS_OP_UNLINK, old_path,
-						NULL, 0, 0, 0, 0, NULL, 0) < 0) {
-				fprintf(stderr,
-					"Failed to append external RENAME unlink record\n");
-				rt->batch_error = 1;
-			}
-		} else if (new_rc == 0) {
-			fprintf(stderr,
-				"Skipping RENAME into tracked tree; source content is unavailable for replay: %s\n",
-				new_path);
-			rt->batch_error = 1;
-		}
-		if (e->is_dir) {
-			if (old_rc == 0 && new_rc == 0) {
-				move_dir_subtree(rt, &e->object, old_path, new_path);
-			} else if (old_rc == 0) {
-				remove_dir_subtree(rt, old_path);
-			} else if (new_rc == 0) {
-				char abs_path[PATH_MAX];
-
-				if (join_abs(rt->root, new_path, abs_path,
-					     sizeof(abs_path)) == 0)
-					seed_dir(rt, abs_path, new_path);
-			}
-		}
-		break;
-	case SD_VFS_OP_MMAP:
-		/*
-		 * Learn the path so writeback/snapshot can resolve the inode.
-		 * No batch record -- mmap itself changes no persistent state.
-		 */
-		path_rc = resolve_event_path(rt, &e->parent, e->name, old_path,
-					     sizeof(old_path));
-		if (path_rc == 0 && !key_is_zero(&e->object))
-			upsert_dir_entry(&rt->files, &e->object, old_path);
-		break;
-	case SD_VFS_OP_WRITEBACK: {
-		struct dir_entry *fe = find_dir_entry(&rt->files, &e->object);
-
-		if (fe)
-			snapshot_range(rt, fe->path, e->offset, e->size);
-		else
-			fprintf(stderr,
-				"WRITEBACK for unresolved inode %llu:%llu offset=%llu\n",
-				e->object.dev, e->object.ino, e->offset);
-		break;
-	}
+		handle_rename(rt, e);
+		return 0;
+	case SD_VFS_OP_WRITEBACK:
+		handle_writeback(rt, e);
+		return 0;
 	case SD_VFS_OP_DIO_SUBMIT:
-		if (!e->data_len || e->data_len != e->size ||
-		    e->data_len > STATEDIFF_VFS_MAX_WRITE_DATA_LEN) {
+		if (!e->data_len || e->data_len != e->size) {
 			fprintf(stderr,
 				"Invalid DIO submit payload: size=%llu data_len=%u cookie=0x%llx\n",
 				e->size, e->data_len, e->cookie);
@@ -1424,36 +1720,156 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 				e->cookie);
 			rt->batch_error = 1;
 		}
-		break;
+		return 0;
 	case SD_VFS_OP_DIO_SUBMIT_DONE:
-		if (e->data_len) {
-			fprintf(stderr,
-				"Invalid DIO DONE payload for cookie 0x%llx\n",
-				e->cookie);
-			rt->batch_error = 1;
-		} else {
-			dio_submit_done(rt, e->cookie, e->size);
-		}
-		break;
-	case SD_VFS_OP_DIO_COMPLETE:
-		path_rc = resolve_event_path(rt, &e->parent, e->name, old_path,
-					     sizeof(old_path));
-		dio_note_completion(rt, e->cookie, e->ret,
-				    (path_rc == 0 && e->name[0]) ? old_path : NULL);
-		break;
+		dio_submit_done(rt, e->cookie, e->size);
+		return 0;
 	case SD_VFS_OP_DIO_ABORT:
-		if (e->data_len) {
+		dio_abort(rt, e->cookie);
+		return 0;
+	case SD_VFS_OP_DIO_DROP: {
+		struct dio_tentative *dio = dio_find(&rt->dios, e->cookie);
+
+		if (dio)
+			dio_remove(&rt->dios, dio);
+		return 0;
+	}
+	case SD_VFS_OP_DIO_COMPLETE:
+		in_tree = e->name[0] &&
+			  resolve_event_path(rt, &e->parent, e->name, path,
+					     sizeof(path)) == 0;
+		if (in_tree && correct_event_path(rt, e, path, sizeof(path)) < 0)
+			goto no_name;
+		if (in_tree)
+			learn_file(rt, key, path);
+		dio_note_completion(rt, e->cookie, e->ret, key,
+				    in_tree ? path : NULL);
+		return 0;
+	case SD_VFS_OP_CHMOD:
+	case SD_VFS_OP_CHOWN:
+		// The root of the tree has no name in it.
+		if (!e->name[0]) {
+			record(rt, e, ".", NULL, 0);
+			return 0;
+		}
+		break;
+	}
+
+	if (resolve_event_path(rt, &e->parent, e->name, path, sizeof(path)) != 0)
+		return 0;
+
+	switch (e->op) {
+	case SD_VFS_OP_MMAP:
+		// An O_TMPFILE file has no name until it is linked.
+		if (correct_event_path(rt, e, path, sizeof(path)) < 0)
+			return 0;
+		break;
+	case SD_VFS_OP_CHMOD:
+	case SD_VFS_OP_CHOWN:
+	case SD_VFS_OP_WRITE:
+	case SD_VFS_OP_TRUNCATE:
+	case SD_VFS_OP_ZERO_RANGE:
+	case SD_VFS_OP_READBACK:
+	case SD_VFS_OP_LINK:
+		if (correct_event_path(rt, e, path, sizeof(path)) < 0)
+			goto no_name;
+		break;
+	}
+
+	switch (e->op) {
+	case SD_VFS_OP_CREATE:
+		record(rt, e, path, NULL, 0);
+		learn_file(rt, key, path);
+		break;
+	case SD_VFS_OP_SYMLINK:
+	case SD_VFS_OP_CHMOD:
+	case SD_VFS_OP_CHOWN:
+		record(rt, e, path, NULL, 0);
+		break;
+	case SD_VFS_OP_WRITE:
+		if (!e->data_len || e->data_len != e->size) {
 			fprintf(stderr,
-				"Invalid DIO ABORT payload for cookie 0x%llx\n",
-				e->cookie);
+				"Invalid WRITE payload from BPF for %s: size=%llu data_len=%u\n",
+				path, e->size, e->data_len);
+			rt->batch_error = 1;
+			break;
+		}
+		record(rt, e, path, NULL, e->flags & SD_VFS_EVENT_F_TRUNCATED);
+		if (e->flags & SD_VFS_EVENT_F_TRUNCATED) {
+			fprintf(stderr,
+				"WRITE for %s exceeded BPF capture limits at offset %llu\n",
+				path, e->offset);
 			rt->batch_error = 1;
 		}
-		dio_abort(rt, e->cookie);
+		learn_file(rt, key, path);
+		break;
+	case SD_VFS_OP_TRUNCATE:
+	case SD_VFS_OP_ZERO_RANGE:
+		flags = e->flags & ~(SD_VFS_EVENT_F_TENTATIVE |
+				      SD_VFS_EVENT_F_NAME_GONE);
+		if (e->op == SD_VFS_OP_ZERO_RANGE &&
+		    (!e->size || (flags & ~SD_VFS_ZERO_RANGE_F_KEEP_SIZE))) {
+			fprintf(stderr,
+				"Invalid ZERO_RANGE event for %s: offset=%llu size=%llu flags=0x%x\n",
+				path, e->offset, e->size, e->flags);
+			rt->batch_error = 1;
+			break;
+		}
+		if (record(rt, e, path, NULL, flags) == 0 &&
+		    (e->flags & SD_VFS_EVENT_F_TENTATIVE))
+			mark_last_tentative(&rt->batch, e->cookie);
+		learn_file(rt, key, path);
+		break;
+	case SD_VFS_OP_UNLINK:
+		if (record(rt, e, path, NULL, 0) == 0)
+			rt->batch.records[rt->batch.count - 1].last_link =
+				!!(e->flags & SD_VFS_EVENT_F_LAST_LINK);
+		forget_name(rt, key, path, e->flags & SD_VFS_EVENT_F_LAST_LINK);
+		break;
+	case SD_VFS_OP_LINK: {
+		char new_path[PATH_MAX];
+
+		if (resolve_event_path(rt, &e->new_parent, e->new_name,
+				       new_path, sizeof(new_path)) == 0) {
+			record(rt, e, path, new_path, 0);
+			learn_name(rt, key, path);
+			learn_name(rt, key, new_path);
+			learn_file(rt, key, new_path);
+		}
+		break;
+	}
+	case SD_VFS_OP_MKDIR:
+		record(rt, e, path, NULL, 0);
+		if (upsert_path(&rt->dirs, key, path) < 0)
+			rt->batch_error = 1;
+		break;
+	case SD_VFS_OP_RMDIR:
+		record(rt, e, path, NULL, 0);
+		remove_subtree(&rt->dirs, path);
+		break;
+	case SD_VFS_OP_MMAP:
+		// mmap() itself changes nothing. Learn the path for the writeback.
+		learn_file(rt, key, path);
+		break;
+	case SD_VFS_OP_READBACK:
+		learn_file(rt, key, path);
+		if (add_dirty_range(&rt->dirty, key, e->offset, e->size) < 0)
+			rt->batch_error = 1;
+		break;
+	case SD_VFS_OP_IMPORT:
+		import_file(rt, e, path);
 		break;
 	default:
 		break;
 	}
 
+	return 0;
+
+no_name:
+	fprintf(stderr,
+		"File %llu:%llu changed after losing the name %s, and no other name is known\n",
+		key->dev, key->ino, e->name);
+	rt->batch_error = 1;
 	return 0;
 }
 
@@ -1481,6 +1897,13 @@ static void usage(const char *prog)
 		"                     that share a file wait less, but concurrent\n"
 		"                     changes to the same bytes may be replayed in the\n"
 		"                     wrong order.\n"
+		"  --no-prune         Keep the changes to files that are deleted later in\n"
+		"                     the same batch.\n"
+		"  --coalesce-cache BYTES\n"
+		"                     Memory for the content of recent writes, so that a\n"
+		"                     write only sends the bytes that differ. Default\n"
+		"                     64 MiB. 0 sends every write in full.\n"
+		"  --compress         Send batches as zstd frames when that is smaller.\n"
 		"  --ring-size BYTES  Ring buffer size, a power of two. Default 64 MiB.\n"
 		"                     Meant for tests. A write that does not fit is\n"
 		"                     refused with ENOSPC before it changes the file.\n",
@@ -1532,8 +1955,30 @@ static unsigned long long stats_loss_count(
 		stats->fallocate_unsupported + stats->internal_failures;
 }
 
-// Fail closed. Any non-zero counter means the batch no longer describes the
-// tree, so the caller must report an error instead of shipping a partial diff.
+// Position of the struct dentry * among the arguments of a kernel function.
+static int find_dentry_arg(const struct btf *btf, const char *name)
+{
+	int id = btf__find_by_name_kind(btf, name, BTF_KIND_FUNC);
+	const struct btf_type *proto;
+	int i;
+
+	if (id < 0)
+		return -1;
+	proto = btf__type_by_id(btf, btf__type_by_id(btf, id)->type);
+	for (i = 0; i < btf_vlen(proto); i++) {
+		const struct btf_type *t =
+			btf__type_by_id(btf, btf_params(proto)[i].type);
+
+		if (!t || !btf_is_ptr(t))
+			continue;
+		t = btf__type_by_id(btf, t->type);
+		if (t && btf_is_struct(t) &&
+		    strcmp(btf__name_by_offset(btf, t->name_off), "dentry") == 0)
+			return i;
+	}
+	return -1;
+}
+
 /*
  * vfs_mkdir() returns int on older kernels and the created dentry on newer
  * ones. Two fexit programs cover both shapes, and only the one whose argument
@@ -1552,6 +1997,8 @@ static int select_kernel_programs(struct statediff_vfs_bpf *skel)
 	const struct btf_type *func;
 	struct btf *btf;
 	int returns_ptr = -1;
+	int has_writev;
+	int dentry_arg;
 	int id;
 
 	btf = btf__load_vmlinux_btf();
@@ -1587,6 +2034,29 @@ static int select_kernel_programs(struct statediff_vfs_bpf *skel)
 				   BTF_KIND_FUNC) < 0)
 		bpf_program__set_autoload(
 			skel->progs.handle_iomap_buffered_write_ret, false);
+	if (btf__find_by_name_kind(btf, "iomap_dio_complete",
+				   BTF_KIND_FUNC) < 0) {
+		bpf_program__set_autoload(
+			skel->progs.handle_iomap_dio_complete, false);
+		bpf_program__set_autoload(
+			skel->progs.handle_iomap_dio_complete_ret, false);
+	}
+	// fexit is reliable where a kretprobe is not, but needs BTF.
+	has_writev = btf__find_by_name_kind(btf, "vfs_writev",
+					    BTF_KIND_FUNC) >= 0;
+	bpf_program__set_autoload(skel->progs.handle_vfs_writev_fentry,
+				  has_writev);
+	bpf_program__set_autoload(skel->progs.handle_vfs_writev_fexit,
+				  has_writev);
+	bpf_program__set_autoload(skel->progs.handle_vfs_writev, !has_writev);
+	bpf_program__set_autoload(skel->progs.handle_vfs_writev_ret,
+				  !has_writev);
+	dentry_arg = find_dentry_arg(btf, "vfs_create");
+	if (dentry_arg >= 0)
+		skel->rodata->vfs_create_dentry_arg = (unsigned int)dentry_arg;
+	else
+		bpf_program__set_autoload(skel->progs.handle_vfs_create_ret,
+					  false);
 	btf__free(btf);
 
 	if (returns_ptr < 0) {
@@ -1602,28 +2072,75 @@ static int select_kernel_programs(struct statediff_vfs_bpf *skel)
 	return 0;
 }
 
+// Fail closed. Any non-zero counter means the batch no longer describes the
+// tree, so the caller must report an error instead of shipping a partial diff.
+/*
+ * How many times the kernel skipped one of the programs. It does so when another
+ * thread was preempted inside that program on the same CPU, which happens on
+ * kernels with full or lazy preemption (the only choices since Linux 7.0).
+ * Each skipped run may be a change that no event reports.
+ */
+static int read_skipped_runs(struct statediff_vfs_bpf *skel,
+			     unsigned long long *skipped)
+{
+	struct bpf_program *prog;
+
+	*skipped = 0;
+	bpf_object__for_each_program(prog, skel->obj) {
+		struct bpf_prog_info info = {};
+		__u32 len = sizeof(info);
+		int fd = bpf_program__fd(prog);
+
+		if (fd < 0)
+			continue; // not loaded on this kernel
+		if (bpf_prog_get_info_by_fd(fd, &info, &len) < 0)
+			return -1;
+		*skipped += info.recursion_misses;
+	}
+	return 0;
+}
+
+// Warn if the kernel can skip programs. debugfs may be missing, so it is a hint.
+static void warn_about_preemption(void)
+{
+	char mode[128] = "";
+	FILE *fp = fopen("/sys/kernel/debug/sched/preempt", "r");
+
+	if (!fp)
+		return;
+	if (fgets(mode, sizeof(mode), fp) &&
+	    (strstr(mode, "(full)") || strstr(mode, "(lazy)")))
+		fprintf(stderr,
+			"WARNING: this kernel runs with full or lazy preemption, so it can "
+			"skip events when threads compete for a CPU. The capture then fails. "
+			"Boot with preempt=voluntary if the kernel supports it.\n");
+	fclose(fp);
+}
+
 static int check_capture_loss(struct statediff_vfs_bpf *skel)
 {
 	struct statediff_vfs_stats stats;
+	unsigned long long skipped;
 	unsigned long long lost;
 
-	if (read_stats(skel, &stats) < 0) {
+	if (read_stats(skel, &stats) < 0 ||
+	    read_skipped_runs(skel, &skipped) < 0) {
 		fprintf(stderr, "Failed to read BPF capture status: %s\n",
 			strerror(errno));
 		return -1;
 	}
 
-	lost = stats_loss_count(&stats);
+	lost = stats_loss_count(&stats) + skipped;
 	if (!lost)
 		return 0;
 
 	fprintf(stderr,
-		"VFS capture is incomplete: ringbuf_drops=%llu write_bytes_dropped=%llu path_read_failures=%llu payload_read_failures=%llu dio_iocb_read_failures=%llu dio_iovec_read_failures=%llu dio_payload_read_failures=%llu fallocate_unsupported=%llu internal_failures=%llu\n",
+		"VFS capture is incomplete: ringbuf_drops=%llu write_bytes_dropped=%llu path_read_failures=%llu payload_read_failures=%llu dio_iocb_read_failures=%llu dio_iovec_read_failures=%llu dio_payload_read_failures=%llu fallocate_unsupported=%llu internal_failures=%llu skipped_runs=%llu\n",
 		stats.ringbuf_drops, stats.write_bytes_dropped,
 		stats.path_read_failures, stats.payload_read_failures,
 		stats.dio_iocb_read_failures, stats.dio_iovec_read_failures,
 		stats.dio_payload_read_failures, stats.fallocate_unsupported,
-		stats.internal_failures);
+		stats.internal_failures, skipped);
 	return -1;
 }
 
@@ -1712,17 +2229,32 @@ static unsigned long long monotonic_ms(void)
 }
 
 /*
+ * A libaio write that has completed, but whose submission has not returned yet.
+ * The service may already have been told that it is done.
+ */
+static int dio_completion_waits(const struct dio_table *t)
+{
+	size_t i;
+
+	for (i = 0; i < t->count; i++) {
+		if (t->entries[i].completion_seen && !t->entries[i].submit_done)
+			return 1;
+	}
+	return 0;
+}
+
+/*
  * A batch may not be closed around a tentative record: sending it would ship an
  * fallocate that can still fail, and holding it back would withhold the mutations
  * recorded after it. The event that settles it is moments away, so wait for it.
  * Events that arrive meanwhile join this batch in order.
  */
-static void wait_for_tentative(struct statediff_vfs_bpf *skel,
+static void wait_for_unsettled(struct statediff_vfs_bpf *skel,
 			       struct ring_buffer *rb, struct runtime_state *rt)
 {
 	unsigned long long deadline = monotonic_ms() + FALLOC_WAIT_MS;
 
-	while (rt->batch.tentative_count) {
+	while (rt->batch.tentative_count || dio_completion_waits(&rt->dios)) {
 		struct statediff_vfs_stats stats;
 		int consumed;
 
@@ -1734,8 +2266,8 @@ static void wait_for_tentative(struct statediff_vfs_bpf *skel,
 		}
 		if (monotonic_ms() >= deadline) {
 			fprintf(stderr,
-				"%zu fallocate call(s) still running after %d ms\n",
-				rt->batch.tentative_count, FALLOC_WAIT_MS);
+				"Operations are still running after %d ms\n",
+				FALLOC_WAIT_MS);
 			rt->batch_error = 1;
 			return;
 		}
@@ -1748,44 +2280,316 @@ static void wait_for_tentative(struct statediff_vfs_bpf *skel,
 	}
 }
 
-// Send one complete batch and retain it if the client disconnects.
-static int capture_and_send(struct capture_socket *sock,
-			    struct statediff_vfs_bpf *skel,
-			    struct ring_buffer *rb, struct runtime_state *rt)
+static void drain_events(struct ring_buffer *rb, struct runtime_state *rt)
 {
-	uint64_t wire_error = htole64(STATEDIFF_VFS_SOCKET_ERROR_SIZE);
-	int mmap_fd = mmap_snapshot ? bpf_map__fd(skel->maps.mmap_files) : -1;
-	int consumed;
+	int consumed = ring_buffer__consume(rb);
 
-	consumed = ring_buffer__consume(rb);
 	if (consumed < 0) {
 		fprintf(stderr, "Failed to drain VFS events: %d\n", consumed);
 		rt->batch_error = 1;
 	}
-	if (mmap_fd >= 0 && snapshot_mmap_files(rt, mmap_fd) < 0) {
-		fprintf(stderr, "Failed to snapshot mmap-backed files: %s\n",
+}
+
+// How often a file that keeps being renamed is looked up again.
+#define READ_BACK_ATTEMPTS 100
+
+// Turn every dirty range into WRITE records.
+static void read_back_all(struct statediff_vfs_bpf *skel,
+			  struct ring_buffer *rb, struct runtime_state *rt)
+{
+	int attempts = 0;
+	size_t i = 0;
+
+	merge_dirty_ranges(&rt->dirty);
+	while (i < rt->dirty.count && !rt->batch_error) {
+		struct dirty_range range = rt->dirty.entries[i];
+		int rc = read_back(rt, &range);
+
+		if (rc == 0) {
+			i++;
+			attempts = 0;
+			continue;
+		}
+		if (rc < 0 || ++attempts > READ_BACK_ATTEMPTS) {
+			fprintf(stderr, "Failed to read back file %llu:%llu: %s\n",
+				range.key.dev, range.key.ino,
+				rc < 0 ? strerror(errno) : "it keeps moving");
+			rt->batch_error = 1;
+			break;
+		}
+		// Renamed or deleted. The event is there or about to arrive.
+		ring_buffer__poll(rb, 1);
+		wait_for_unsettled(skel, rb, rt);
+	}
+	rt->dirty.count = 0;
+}
+
+static void free_record(struct batch_record *record)
+{
+	free(record->path);
+	free(record->new_path);
+	free(record->data);
+	record->path = NULL;
+}
+
+// Close the gaps that free_record() left.
+static void compact_batch(struct event_batch *b)
+{
+	size_t kept = 0;
+	size_t i;
+
+	for (i = 0; i < b->count; i++) {
+		if (b->records[i].path)
+			b->records[kept++] = b->records[i];
+	}
+	b->count = kept;
+}
+
+// A file and the index of the record that removes it.
+#define NEVER_SEEN SIZE_MAX
+#define NOT_REMOVED (SIZE_MAX - 1)
+struct removed_file {
+	struct statediff_vfs_inode_key key;
+	size_t record;
+};
+
+static size_t removed_slot(const struct removed_file *t, size_t mask,
+			   const struct statediff_vfs_inode_key *key)
+{
+	size_t i = (key->ino * 0x9e3779b97f4a7c15ULL ^ key->dev) & mask;
+
+	while (t[i].record != NEVER_SEEN && !key_equal(&t[i].key, key))
+		i = (i + 1) & mask;
+	return i;
+}
+
+/*
+ * Drop the changes to files that a later record in this batch removes. SQLite,
+ * for example, creates and deletes a journal file in every transaction.
+ *
+ * The records are scanned from the newest to the oldest, so a file that is
+ * recreated keeps everything after its last removal. An UNLINK only counts if it
+ * removed the last name, because the content is visible through any other. RENAME
+ * and LINK end the search for the files seen so far: the older records of a file
+ * are what its other path gets its content from.
+ *
+ * The UNLINK stays if the file is older than the batch. If the batch creates it
+ * too, neither record is needed.
+ */
+static int prune_batch(struct event_batch *b)
+{
+	struct removed_file *removed;
+	// Removals from this record on no longer count.
+	size_t barrier = NOT_REMOVED;
+	size_t size = 16;
+	size_t unlinks = 0;
+	size_t i;
+
+	for (i = 0; i < b->count; i++)
+		unlinks += b->records[i].last_link;
+	if (!unlinks)
+		return 0;
+	while (size < unlinks * 2)
+		size *= 2;
+	removed = malloc(size * sizeof(*removed));
+	if (!removed)
+		return -1;
+	for (i = 0; i < size; i++)
+		removed[i].record = NEVER_SEEN;
+
+	for (i = b->count; i-- > 0;) {
+		struct batch_record *record = &b->records[i];
+		struct removed_file *file =
+			&removed[removed_slot(removed, size - 1, &record->key)];
+
+		switch (record->op) {
+		case SD_VFS_OP_RENAME:
+		case SD_VFS_OP_LINK:
+			barrier = i;
+			break;
+		case SD_VFS_OP_UNLINK:
+			if (!record->last_link)
+				break;
+			file->key = record->key;
+			file->record = i;
+			break;
+		case SD_VFS_OP_CREATE:
+		case SD_VFS_OP_SYMLINK:
+			if (file->record < barrier) {
+				free_record(&b->records[file->record]);
+				free_record(record);
+			}
+			// The inode may have been another file before.
+			if (file->record != NEVER_SEEN)
+				file->record = NOT_REMOVED;
+			break;
+		case SD_VFS_OP_WRITE:
+		case SD_VFS_OP_TRUNCATE:
+		case SD_VFS_OP_ZERO_RANGE:
+		case SD_VFS_OP_CHMOD:
+		case SD_VFS_OP_CHOWN:
+			if (file->record < barrier)
+				free_record(record);
+			break;
+		}
+	}
+	free(removed);
+	compact_batch(b);
+	return 0;
+}
+
+struct split_write {
+	struct event_batch *out;
+	const struct batch_record *write;
+};
+
+// Add one part of a WRITE as a record of its own.
+static int add_split_write(void *ctx, size_t start, size_t len)
+{
+	struct split_write *s = ctx;
+	struct batch_record part = *s->write;
+
+	if (s->out->count == s->out->cap && grow_event_batch(s->out) < 0)
+		return -1;
+	part.offset += start;
+	part.size = len;
+	part.data_len = (unsigned int)len;
+	part.path = strdup(s->write->path);
+	part.data = malloc(len);
+	if (!part.path || !part.data) {
+		free(part.path);
+		free(part.data);
+		return -1;
+	}
+	memcpy(part.data, (const char *)s->write->data + start, len);
+	s->out->records[s->out->count++] = part;
+	return 0;
+}
+
+/*
+ * Reduce each WRITE to the bytes that differ from what the backups have by then.
+ * Records before `optimized` went through this in an earlier capture that could
+ * not be sent, and the cache already counts them.
+ */
+static int coalesce_batch(struct runtime_state *rt)
+{
+	struct event_batch *b = &rt->batch;
+	struct event_batch out = { .next_seq = b->next_seq };
+	size_t i;
+
+	for (i = 0; i < b->count; i++) {
+		struct batch_record *record = &b->records[i];
+
+		if (i >= b->optimized) {
+			struct split_write split = { &out, record };
+
+			switch (record->op) {
+			case SD_VFS_OP_WRITE:
+				// Each part repeats the header and the path.
+				if (known_bytes_write(
+					    rt->known, &record->key,
+					    record->offset, record->data,
+					    record->data_len,
+					    sizeof(struct statediff_vfs_record_header) +
+					    strlen(record->path),
+					    add_split_write, &split) < 0)
+					goto err;
+				continue;
+			case SD_VFS_OP_CREATE:
+				known_bytes_forget(rt->known, &record->key, 0,
+						   ULLONG_MAX);
+				break;
+			case SD_VFS_OP_UNLINK:
+				if (record->last_link)
+					known_bytes_forget(rt->known,
+							   &record->key, 0,
+							   ULLONG_MAX);
+				break;
+			case SD_VFS_OP_TRUNCATE:
+				known_bytes_forget(rt->known, &record->key,
+						   record->size, ULLONG_MAX);
+				break;
+			case SD_VFS_OP_ZERO_RANGE:
+				known_bytes_forget(rt->known, &record->key,
+						   record->offset,
+						   record->offset + record->size);
+				break;
+			}
+		}
+		if (out.count == out.cap && grow_event_batch(&out) < 0)
+			goto err;
+		out.records[out.count++] = *record;
+		// The new batch owns the strings and the data now.
+		record->path = NULL;
+		record->new_path = NULL;
+		record->data = NULL;
+	}
+	free_event_batch(b);
+	*b = out;
+	return 0;
+
+err:
+	free_event_batch(&out);
+	return -1;
+}
+
+static int optimize_batch(struct runtime_state *rt)
+{
+	if (rt->batch.count == rt->batch.optimized)
+		return 0;
+	if (prune && !rt->batch.optimized && prune_batch(&rt->batch) < 0)
+		return -1;
+	if (rt->known && coalesce_batch(rt) < 0)
+		return -1;
+	rt->batch.optimized = rt->batch.count;
+	return 0;
+}
+
+// Collect everything that happened up to now, and fail closed if any is lost.
+static int close_batch(struct statediff_vfs_bpf *skel, struct ring_buffer *rb,
+		       struct runtime_state *rt)
+{
+	drain_events(rb, rt);
+	if (mmap_snapshot) {
+		if (snapshot_mmap_files(rt, bpf_map__fd(skel->maps.mmap_files)) < 0) {
+			fprintf(stderr, "Failed to flush mapped files: %s\n",
+				strerror(errno));
+			rt->batch_error = 1;
+		}
+		drain_events(rb, rt);
+	}
+	wait_for_unsettled(skel, rb, rt);
+	read_back_all(skel, rb, rt);
+	if (check_capture_loss(skel) < 0)
+		rt->batch_error = 1;
+	if (!rt->batch_error && optimize_batch(rt) < 0) {
+		fprintf(stderr, "Failed to optimize a batch: %s\n",
 			strerror(errno));
 		rt->batch_error = 1;
 	}
-	if (mmap_fd >= 0) {
-		consumed = ring_buffer__consume(rb);
-		if (consumed < 0) {
-			fprintf(stderr,
-				"Failed to drain mmap writeback events: %d\n",
-				consumed);
-			rt->batch_error = 1;
-		}
-	}
-	wait_for_tentative(skel, rb, rt);
-	if (check_capture_loss(skel) < 0)
-		rt->batch_error = 1;
+	return rt->batch_error ? -1 : 0;
+}
 
-	if (rt->batch_error) {
+/*
+ * Send one complete batch and retain it if the client disconnects. If `discard`
+ * is set, drop it instead and answer with a zero length.
+ */
+static int capture_and_send(struct capture_socket *sock, int discard,
+			    struct statediff_vfs_bpf *skel,
+			    struct ring_buffer *rb, struct runtime_state *rt)
+{
+	uint64_t wire_error = htole64(STATEDIFF_VFS_SOCKET_ERROR_SIZE);
+
+	if (close_batch(skel, rb, rt) < 0) {
 		// Tell the client that the batch is incomplete before closing.
 		send_all(sock->client_fd, &wire_error, sizeof(wire_error));
 		return -1;
 	}
 
+	if (discard) {
+		reset_event_batch(&rt->batch);
+		known_bytes_clear(rt->known);
+	}
 	if (send_batch(sock->client_fd, &rt->batch) < 0) {
 		fprintf(stderr,
 			"Failed to send VFS batch; retaining %zu record(s): %s\n",
@@ -1845,14 +2649,17 @@ static int service_capture_socket(struct capture_socket *sock,
 	for (i = 0; i < (size_t)received; i++) {
 		int rc;
 
-		if (commands[i] != STATEDIFF_VFS_SOCKET_GET) {
+		if (commands[i] != STATEDIFF_VFS_SOCKET_GET &&
+		    commands[i] != STATEDIFF_VFS_SOCKET_CLEAR) {
 			fprintf(stderr, "Unknown capture command: 0x%02x\n",
 				(unsigned char)commands[i]);
 			close_capture_client(sock);
 			return 0;
 		}
 
-		rc = capture_and_send(sock, skel, rb, rt);
+		rc = capture_and_send(sock,
+				      commands[i] == STATEDIFF_VFS_SOCKET_CLEAR,
+				      skel, rb, rt);
 		if (rc < 0)
 			return -1;
 		if (rc > 0) {
@@ -1897,6 +2704,22 @@ int main(int argc, char **argv)
 			mmap_snapshot = 1;
 		} else if (strcmp(argv[i], "--no-lock-order") == 0) {
 			lock_order = 0;
+		} else if (strcmp(argv[i], "--no-prune") == 0) {
+			prune = 0;
+		} else if (strcmp(argv[i], "--compress") == 0) {
+			compress_batches = 1;
+		} else if (strcmp(argv[i], "--coalesce-cache") == 0 &&
+			   i + 1 < argc) {
+			char *end;
+
+			errno = 0;
+			coalesce_cache = strtoul(argv[i + 1], &end, 0);
+			if (errno || end == argv[i + 1] || *end) {
+				fprintf(stderr, "Invalid cache size %s\n",
+					argv[i + 1]);
+				return 1;
+			}
+			consumed_args = 2;
 		} else if (strcmp(argv[i], "--ring-size") == 0 && i + 1 < argc) {
 			if (parse_ring_size(argv[i + 1]) < 0)
 				return 1;
@@ -1923,6 +2746,14 @@ int main(int argc, char **argv)
 	}
 
 	rt.batch.next_seq = 1;
+	// Anything less than a page could not hold a single one.
+	if (coalesce_cache >= 4096) {
+		rt.known = known_bytes_new(coalesce_cache);
+		if (!rt.known) {
+			fprintf(stderr, "Failed to allocate the content cache\n");
+			return 1;
+		}
+	}
 
 	if (!realpath(target_dir, resolved)) {
 		fprintf(stderr, "Failed to resolve %s: %s\n",
@@ -1978,13 +2809,18 @@ int main(int argc, char **argv)
 		goto cleanup;
 	}
 
-	// Allocate one large event scratch slot per possible CPU.
 	{
 		int ncpus = libbpf_num_possible_cpus();
+		unsigned int slots;
 
 		if (ncpus < 1)
 			ncpus = 1;
-		err = bpf_map__set_max_entries(skel->maps.event_scratch, ncpus);
+		slots = (unsigned int)ncpus + STATEDIFF_VFS_SPARE_SCRATCH;
+		skel->rodata->cpu_count = (unsigned int)ncpus;
+		err = bpf_map__set_max_entries(skel->maps.event_scratch, slots);
+		if (!err)
+			err = bpf_map__set_max_entries(
+				skel->maps.event_scratch_busy, slots);
 		if (err) {
 			fprintf(stderr,
 				"Failed to size event_scratch map: %d\n", err);
@@ -1997,6 +2833,8 @@ int main(int argc, char **argv)
 		bpf_program__set_autoload(skel->progs.handle_security_mmap_file,
 					  false);
 		bpf_program__set_autoload(
+			skel->progs.handle_security_file_mprotect, false);
+		bpf_program__set_autoload(
 			skel->progs.handle_folio_start_writeback, false);
 	}
 
@@ -2005,11 +2843,9 @@ int main(int argc, char **argv)
 		struct bpf_program *hooks[] = {
 			skel->progs.handle_do_filp_open_entry,
 			skel->progs.handle_do_file_open_entry,
-			skel->progs.handle_d_instantiate_new_ret,
-			skel->progs.handle_d_instantiate_ret,
-			skel->progs.handle_generic_perform_write_ret,
-			skel->progs.handle_iomap_buffered_write_ret,
-			skel->progs.handle_notify_change_ret,
+			skel->progs.handle_d_instantiate_new,
+			skel->progs.handle_d_instantiate,
+			skel->progs.handle_d_move_ret,
 			skel->progs.handle_file_modified_ret,
 		};
 
@@ -2097,6 +2933,7 @@ int main(int argc, char **argv)
 			"WARNING: lock ordering OFF; concurrent mutations of the "
 			"same file are captured, but their order is NOT "
 			"guaranteed.\n");
+	warn_about_preemption();
 	if (!mmap_snapshot)
 		fprintf(stderr,
 			"WARNING: mmap snapshot OFF; content written through "
@@ -2166,20 +3003,7 @@ cleanup:
 	if (epoll_fd >= 0)
 		close(epoll_fd);
 	if (rb && !socket_path) {
-		int mmap_fd = (mmap_snapshot && skel) ?
-			bpf_map__fd(skel->maps.mmap_files) : -1;
-
-		// Drain events before requesting mmap writeback.
-		ring_buffer__consume(rb);
-		if (mmap_fd >= 0) {
-			snapshot_mmap_files(&rt, mmap_fd);
-			// Drain the writeback ranges appended by the BPF program.
-			ring_buffer__consume(rb);
-		}
-		wait_for_tentative(skel, rb, &rt);
-		if (check_capture_loss(skel) < 0)
-			rt.batch_error = 1;
-		if (rt.batch_error) {
+		if (close_batch(skel, rb, &rt) < 0) {
 			fprintf(stderr,
 				"Not writing %s because capture became incomplete\n",
 				rt.output_path);
@@ -2203,7 +3027,10 @@ cleanup:
 			rt.dios.count);
 	dio_free_all(&rt.dios);
 	free_event_batch(&rt.batch);
-	free_dir_table(&rt.dirs);
-	free_dir_table(&rt.files);
+	free_path_table(&rt.dirs);
+	free_path_table(&rt.files);
+	free_path_table(&rt.links);
+	free(rt.dirty.entries);
+	known_bytes_free(rt.known);
 	return err < 0 ? -err : err;
 }

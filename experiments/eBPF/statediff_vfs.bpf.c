@@ -8,6 +8,7 @@
 #define S_IFMT 00170000
 #define S_IFDIR 0040000
 #define S_IFREG 0100000
+#define S_IFLNK 0120000
 
 // From include/linux/fs.h, set on file->f_mode iff the open path created it.
 #define FMODE_CREATED 0x100000
@@ -21,6 +22,20 @@
 
 // From include/linux/fs.h, aio_prep_rw() marks write kiocbs with this bit.
 #define IOCB_WRITE (1 << 18)
+
+// From include/linux/iomap.h, a direct I/O that writes.
+#define IOMAP_DIO_WRITE (1U << 30)
+
+// From include/linux/fs.h, the iattr fields that an inode change sets.
+#define ATTR_MODE (1 << 0)
+#define ATTR_UID (1 << 1)
+#define ATTR_GID (1 << 2)
+
+// From include/linux/mm.h.
+#define VM_SHARED 0x8
+
+// Longest symlink target, PATH_MAX including the terminating NUL.
+#define SYMLINK_MAX 4096
 
 // mmap(2) prot/flags bits we care about (uapi/asm-generic/mman-common.h).
 #define PROT_WRITE 0x2
@@ -123,6 +138,8 @@ struct statediff_vfs_pending {
 	 * is never mistaken for this one.
 	 */
 	unsigned long long target_ptr;
+	// rename only: the dentry that is being moved.
+	unsigned long long source_ptr;
 	// Set when this filesystem's events are sent under the inode lock.
 	unsigned int lock_ordered;
 	// fallocate only: the tentative event has been sent.
@@ -251,20 +268,39 @@ struct {
 	__type(value, struct statediff_vfs_pending);
 } pending_rename SEC(".maps");
 
+// Threads inside vfs_link(). The value is the dentry of the existing name.
 struct {
-	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__uint(max_entries, 1);
-	__type(key, unsigned int);
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 8192);
+	__type(key, unsigned long long);
+	__type(value, unsigned long long);
+} pending_link SEC(".maps");
+
+// Threads inside vfs_symlink(). The value is the target string.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 8192);
+	__type(key, unsigned long long);
+	__type(value, unsigned long long);
+} pending_symlink SEC(".maps");
+
+/*
+ * A staging buffer for each thread. It must not be one for each CPU: the kernel
+ * can switch to another thread in the middle of a BPF program, and that thread
+ * would then overwrite a buffer that is still in use.
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
 	__type(value, struct statediff_vfs_pending);
 } scratch SEC(".maps");
 
 /*
- * Per-CPU staging buffer for variable-length write events. This deliberately is
- * NOT a BPF_MAP_TYPE_PERCPU_ARRAY. The per-CPU allocator caps a single element
- * at PCPU_MIN_UNIT_SIZE (32 KiB), but statediff_vfs_event_storage is ~4 MiB, so
- * a per-CPU array fails to create with -ENOMEM (the whole skeleton then fails to
- * load). Use a plain array indexed by CPU id instead, and userspace sizes
- * max_entries to the number of possible CPUs before load.
+ * Staging buffers for write events, one for each CPU and a few to spare. A
+ * thread claims one while it uses it, for the reason given above. They are ~4
+ * MiB each, too large for a BPF_MAP_TYPE_PERCPU_ARRAY, whose elements are limited
+ * to 32 KiB. Userspace sets max_entries of both maps before load.
  */
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -273,20 +309,74 @@ struct {
 	__type(value, struct statediff_vfs_event_storage);
 } event_scratch SEC(".maps");
 
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, unsigned int);
+	__type(value, unsigned long long);
+} event_scratch_busy SEC(".maps");
+
+// The spare buffers come after the ones of the CPUs.
+const volatile unsigned int cpu_count = 1;
+
 /*
- * Candidate libaio cookies (user iocb pointers), registered before
- * io_submit_one touches user memory. At completion, ki_flags distinguishes
- * writes from reads without dereferencing the user IOCB. fexit/io_submit_one
- * removes non-writes and failed submissions, while successful asynchronous
- * writes remain until aio_complete_rw removes them. A synchronous completion may
- * remove its cookie before fexit stages the payload, which is intentional.
+ * libaio requests between their submission and their completion, by the address
+ * of the user iocb. The value is the id of the request, shifted, and a state in
+ * the low bits. The id is the cookie of the events, because the service can use
+ * the iocb again as soon as the request is completed, even if the io_submit(2)
+ * that issued it has not returned yet.
  */
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 8192);
 	__type(key, unsigned long long);
-	__type(value, unsigned char);
+	__type(value, unsigned long long);
 } dio_inflight SEC(".maps");
+
+#define DIO_STATE_BITS 2
+// There was no buffer for the payload, so the completion asks for a read-back.
+#define DIO_NOT_STAGED 0ULL
+// The payload is not staged yet.
+#define DIO_SUBMITTING 1ULL
+// The payload is staged, and userspace waits for the completion.
+#define DIO_STAGED 2ULL
+// Completed before the payload was staged.
+#define DIO_COMPLETED_EARLY 3ULL
+
+unsigned long long dio_last_id;
+
+// Threads that stage a payload. The value is the address of the user iocb.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 8192);
+	__type(key, unsigned long long);
+	__type(value, unsigned long long);
+} staging_aio SEC(".maps");
+
+// Threads inside io_submit_one(). The value is the id of the request.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 8192);
+	__type(key, unsigned long long);
+	__type(value, unsigned long long);
+} pending_aio SEC(".maps");
+
+/*
+ * Direct I/O on its way through iomap_dio_complete(), which frees the iomap_dio.
+ * The key is its address, which is all that the return hook still has.
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 8192);
+	__type(key, unsigned long long);
+	__type(value, unsigned long long);
+} dio_iocbs SEC(".maps");
+
+// Tells libaio writes, which have their own hooks, from other direct writes.
+extern const void aio_complete_rw __ksym;
+
+// Position of the dentry among the arguments of vfs_create().
+const volatile unsigned int vfs_create_dentry_arg = 2;
 
 // PID of the capturer itself, so its own filesystem activity is skipped.
 const volatile unsigned int ignored_pid = 0;
@@ -366,6 +456,7 @@ static __always_inline void init_pending(struct statediff_vfs_pending *p,
 	p->pos_ptr = 0;
 	p->iov_segs = 0;
 	p->target_ptr = 0;
+	p->source_ptr = 0;
 	p->lock_ordered = 0;
 	p->tentative = 0;
 	p->emitted = 0;
@@ -386,10 +477,10 @@ static __always_inline void init_pending(struct statediff_vfs_pending *p,
 
 static __always_inline struct statediff_vfs_pending *get_scratch(unsigned int op)
 {
-	unsigned int key = 0;
 	struct statediff_vfs_pending *p;
 
-	p = bpf_map_lookup_elem(&scratch, &key);
+	p = bpf_task_storage_get(&scratch, bpf_get_current_task_btf(), 0,
+				 BPF_LOCAL_STORAGE_GET_F_CREATE);
 	if (!p) {
 		count_error(SD_VFS_ERROR_INTERNAL, 1);
 		return 0;
@@ -518,6 +609,22 @@ static __always_inline int read_dentry_name(struct dentry *dentry, char *name)
 }
 
 /*
+ * A dentry leaves the hash table when its name is removed. The inode can live on
+ * under another hard link, so the change is real, but nothing here leads to that
+ * other name. The same goes for an O_TMPFILE descriptor after linkat() gave its
+ * file a name. SD_VFS_EVENT_F_NAME_GONE asks the recorder to find the name.
+ */
+static __always_inline int name_is_gone(struct dentry *dentry)
+{
+	return BPF_CORE_READ(dentry, d_hash.pprev) == 0;
+}
+
+static __always_inline unsigned int gone_flag(struct dentry *dentry)
+{
+	return name_is_gone(dentry) ? SD_VFS_EVENT_F_NAME_GONE : 0;
+}
+
+/*
  * The name and parent that a write is recorded under are resolved at
  * completion rather than at entry. The file may be renamed by another thread
  * in between, after which the entry-time name no longer refers to it: the
@@ -538,6 +645,7 @@ static __always_inline int refresh_target(struct dentry *dentry,
 		count_error(SD_VFS_ERROR_PATH_READ, 1);
 		return 0;
 	}
+	p->flags |= gone_flag(dentry);
 	return 1;
 }
 
@@ -598,11 +706,85 @@ static __always_inline int emit_control(unsigned int op,
 	return 0;
 }
 
-static __always_inline struct statediff_vfs_event_storage *get_event_scratch(void)
+/*
+ * Report that [offset, offset + size) of a file changed, without the bytes. The
+ * recorder reads them from the file. The event is built in the ring buffer
+ * because this can run in softirq, where the scratch entry may belong to
+ * the interrupted task.
+ */
+static __always_inline void emit_readback(struct file *file,
+					  unsigned long long offset,
+					  unsigned long long size)
 {
-	unsigned int key = bpf_get_smp_processor_id();
+	struct statediff_vfs_inode_key parent = {};
+	struct statediff_vfs_event *e;
+	struct dentry *dentry;
+	struct inode *inode;
 
-	return bpf_map_lookup_elem(&event_scratch, &key);
+	dentry = BPF_CORE_READ(file, f_path.dentry);
+	inode = BPF_CORE_READ(file, f_inode);
+	if (!dentry || !inode || !dentry_parent_key(dentry, &parent) ||
+	    !dir_is_tracked(&parent) || inode_unlinked(inode))
+		return;
+	if ((BPF_CORE_READ(inode, i_mode) & S_IFMT) != S_IFREG)
+		return;
+
+	e = reserve_empty_event();
+	if (!e) {
+		count_error(SD_VFS_ERROR_RINGBUF_DROP, 1);
+		return;
+	}
+	__builtin_memset(e, 0, STATEDIFF_VFS_EVENT_HEADER_LEN);
+	e->op = SD_VFS_OP_READBACK;
+	e->flags = gone_flag(dentry);
+	e->offset = offset;
+	e->size = size;
+	e->parent = parent;
+	inode_to_key(inode, &e->object);
+	if (!read_dentry_name(dentry, e->name)) {
+		count_error(SD_VFS_ERROR_PATH_READ, 1);
+		bpf_ringbuf_discard(e, 0);
+		return;
+	}
+	bpf_ringbuf_submit(e, 0);
+}
+
+/*
+ * Claim a staging buffer. Returns 0 if all that this thread may use are taken,
+ * which needs several threads to be interrupted while they stage a write. `*busy`
+ * goes to release_event_scratch() afterwards.
+ */
+static __always_inline struct statediff_vfs_event_storage *
+claim_event_scratch(unsigned long long **busy)
+{
+	unsigned int slot = bpf_get_smp_processor_id();
+	int i;
+
+	for (i = 0; i <= STATEDIFF_VFS_SPARE_SCRATCH; i++) {
+		unsigned long long *flag;
+
+		flag = bpf_map_lookup_elem(&event_scratch_busy, &slot);
+		if (flag && __sync_val_compare_and_swap(flag, 0, 1) == 0) {
+			*busy = flag;
+			return bpf_map_lookup_elem(&event_scratch, &slot);
+		}
+		slot = cpu_count + i;
+	}
+	return 0;
+}
+
+static __always_inline void release_event_scratch(unsigned long long *busy)
+{
+	__sync_lock_test_and_set(busy, 0);
+}
+
+// Have a part of a write read from the file, because it could not be staged.
+static __noinline int emit_write_readback(struct file *file,
+					  unsigned long long offset,
+					  unsigned long long size)
+{
+	emit_readback(file, offset, size);
+	return 0;
 }
 
 // Shared return-hook path. Publish the staged record only when the operation
@@ -663,12 +845,21 @@ static __always_inline int save_child_op(void *map, unsigned int op,
 
 	p->mode = mode;
 	dentry_to_key(dentry, &p->object);
+	p->target_ptr = (unsigned long long)BPF_CORE_READ(dentry, d_inode);
 	p->is_dir = op == SD_VFS_OP_MKDIR || op == SD_VFS_OP_RMDIR ||
 		dentry_is_dir(dentry);
 
 	if (bpf_map_update_elem(map, &key, p, BPF_ANY) < 0)
 		count_error(SD_VFS_ERROR_INTERNAL, 1);
 	return 0;
+}
+
+// The owner travels in the offset and size of a record that has neither.
+static __always_inline void set_owner(struct statediff_vfs_pending *p,
+				      struct inode *inode)
+{
+	p->offset = BPF_CORE_READ(inode, i_uid.val);
+	p->size = BPF_CORE_READ(inode, i_gid.val);
 }
 
 static __always_inline void emit_create(struct dentry *dentry,
@@ -693,6 +884,7 @@ static __always_inline void emit_create(struct dentry *dentry,
 	inode_to_key(inode, &p->object);
 	p->mode = BPF_CORE_READ(inode, i_mode);
 	p->is_dir = inode_is_dir(inode);
+	set_owner(p, inode);
 
 	e = reserve_empty_event();
 	if (!e) {
@@ -713,8 +905,10 @@ static __always_inline void emit_create(struct dentry *dentry,
  * The filesystem's create() ends in d_instantiate_new() (ext4, F2FS) or
  * d_instantiate() (XFS), with the parent directory still locked, so CREATE is
  * sent from there and cannot trade places with an unlink or rename of the same
- * name. Both functions also serve mkdir, symlink, link, and O_TMPFILE. Marking
- * the thread here limits the hooks to a regular file made by open(O_CREAT).
+ * name. It is sent at entry: once the function runs, other threads can find the
+ * file, and their changes to it must come later. mkdir, symlink, and link end in
+ * the same functions, and O_TMPFILE does too. The maps of pending calls tell
+ * which one this is.
  */
 static __always_inline int open_entry(struct open_flags *op)
 {
@@ -751,17 +945,154 @@ int BPF_PROG(handle_do_file_open_entry, int dfd, void *pathname,
 	return open_entry(op);
 }
 
-static __always_inline int create_instantiated(struct dentry *dentry,
-					       struct inode *inode)
+/*
+ * link(2). When the existing name is outside the tree, or when there is none
+ * because the file came from O_TMPFILE, the content was never captured and the
+ * recorder has to read all of it.
+ *
+ * The filesystem's link() ends in d_instantiate() with the inode still locked, so
+ * LINK is sent from there and stays ahead of an unlink of the existing name.
+ */
+static __always_inline void emit_link(struct dentry *old_dentry,
+				      struct dentry *new_dentry)
+{
+	struct statediff_vfs_pending *p;
+	struct statediff_vfs_event *e;
+	struct inode *inode;
+
+	p = get_scratch(SD_VFS_OP_LINK);
+	if (!p)
+		return;
+	if (!dentry_parent_key(new_dentry, &p->new_parent) ||
+	    !dir_is_tracked(&p->new_parent))
+		return;
+	inode = BPF_CORE_READ(old_dentry, d_inode);
+	if (!inode_to_key(inode, &p->object) ||
+	    !read_dentry_name(new_dentry, p->new_name)) {
+		count_error(SD_VFS_ERROR_PATH_READ, 1);
+		return;
+	}
+	if (name_is_gone(old_dentry) ||
+	    !dentry_parent_key(old_dentry, &p->parent) ||
+	    !dir_is_tracked(&p->parent)) {
+		p->op = SD_VFS_OP_IMPORT;
+		p->parent = p->new_parent;
+		__builtin_memcpy(p->name, p->new_name, sizeof(p->name));
+		p->mode = BPF_CORE_READ(inode, i_mode);
+		set_owner(p, inode);
+	} else if (!read_dentry_name(old_dentry, p->name)) {
+		count_error(SD_VFS_ERROR_PATH_READ, 1);
+		return;
+	}
+
+	e = reserve_empty_event();
+	if (!e) {
+		count_error(SD_VFS_ERROR_RINGBUF_DROP, 1);
+		return;
+	}
+	fill_common(e, p, 0);
+	bpf_ringbuf_submit(e, 0);
+}
+
+// A new directory is tracked before anything can be created in it.
+static __always_inline void mkdir_done(struct statediff_vfs_pending *p,
+				       struct inode *inode)
+{
+	unsigned char tracked = 1;
+
+	/*
+	 * The mode argument is the requested mode, not the created one:
+	 * current_umask() is applied by do_mkdirat() only when !IS_POSIXACL, so
+	 * on ext4 it is applied later, inside posix_acl_create(). The created
+	 * inode's i_mode is therefore the only authority, as is already relied
+	 * on for CREATE.
+	 */
+	p->mode = BPF_CORE_READ(inode, i_mode);
+	set_owner(p, inode);
+	if (!inode_to_key(inode, &p->object) ||
+	    bpf_map_update_elem(&tracked_dirs, &p->object, &tracked,
+				BPF_ANY) < 0)
+		count_error(SD_VFS_ERROR_INTERNAL, 1);
+	emit_pending_event(&pending_mkdir, 0);
+}
+
+static __always_inline void emit_symlink(struct dentry *dentry,
+					 struct inode *inode,
+					 const char *target)
+{
+	struct statediff_vfs_event *e;
+	struct statediff_vfs_pending *p;
+	long len;
+
+	p = get_scratch(SD_VFS_OP_SYMLINK);
+	if (!p)
+		return;
+	if (!dentry_parent_key(dentry, &p->parent) ||
+	    !dir_is_tracked(&p->parent))
+		return;
+	if (!read_dentry_name(dentry, p->name)) {
+		count_error(SD_VFS_ERROR_PATH_READ, 1);
+		return;
+	}
+	if (inode_to_key(inode, &p->object))
+		set_owner(p, inode);
+
+	e = bpf_ringbuf_reserve(&rb, STATEDIFF_VFS_EVENT_HEADER_LEN + SYMLINK_MAX,
+				0);
+	if (!e) {
+		count_error(SD_VFS_ERROR_RINGBUF_DROP, 1);
+		return;
+	}
+	fill_common(e, p, 0);
+	len = bpf_probe_read_kernel_str((char *)e + STATEDIFF_VFS_EVENT_HEADER_LEN,
+					SYMLINK_MAX, target);
+	// The length includes the terminating NUL, which is not part of it.
+	if (len <= 1) {
+		count_error(SD_VFS_ERROR_PATH_READ, 1);
+		bpf_ringbuf_discard(e, 0);
+		return;
+	}
+	e->data_len = (unsigned int)len - 1;
+	bpf_ringbuf_submit(e, 0);
+}
+
+static __always_inline int instantiated(struct dentry *dentry,
+					struct inode *inode)
 {
 	unsigned long long key = current_key();
+	struct statediff_vfs_pending *mkdir;
+	unsigned long long *value;
 	unsigned char *handled;
+	struct dentry *old;
+
+	if (!dentry || !inode || !inode_lock_ordered(inode))
+		return 0;
+
+	mkdir = bpf_map_lookup_elem(&pending_mkdir, &key);
+	if (mkdir) {
+		if (inode_is_dir(inode))
+			mkdir_done(mkdir, inode);
+		return 0;
+	}
+	value = bpf_map_lookup_elem(&pending_symlink, &key);
+	if (value) {
+		const char *target = (const char *)*value;
+
+		bpf_map_delete_elem(&pending_symlink, &key);
+		emit_symlink(dentry, inode, target);
+		return 0;
+	}
+	value = bpf_map_lookup_elem(&pending_link, &key);
+	if (value) {
+		old = (struct dentry *)*value;
+		bpf_map_delete_elem(&pending_link, &key);
+		emit_link(old, dentry);
+		return 0;
+	}
 
 	handled = bpf_map_lookup_elem(&pending_open, &key);
-	if (!handled || *handled || !dentry || !inode)
-		return 0;
-	if ((BPF_CORE_READ(inode, i_mode) & S_IFMT) != S_IFREG ||
-	    !inode_lock_ordered(inode))
+	if (!handled || *handled ||
+	    (BPF_CORE_READ(inode, i_mode) & S_IFMT) != S_IFREG)
 		return 0;
 
 	*handled = 1;
@@ -769,18 +1100,44 @@ static __always_inline int create_instantiated(struct dentry *dentry,
 	return 0;
 }
 
-SEC("fexit/d_instantiate_new")
-int BPF_PROG(handle_d_instantiate_new_ret, struct dentry *dentry,
-	     struct inode *inode)
+SEC("fentry/vfs_link")
+int BPF_PROG(handle_vfs_link, struct dentry *old_dentry)
 {
-	return create_instantiated(dentry, inode);
+	unsigned long long dentry = (unsigned long long)old_dentry;
+	unsigned long long key = current_key();
+
+	if (!filtered_out() &&
+	    bpf_map_update_elem(&pending_link, &key, &dentry, BPF_ANY) < 0)
+		count_error(SD_VFS_ERROR_INTERNAL, 1);
+	return 0;
 }
 
-SEC("fexit/d_instantiate")
-int BPF_PROG(handle_d_instantiate_ret, struct dentry *dentry,
+SEC("fexit/vfs_link")
+int BPF_PROG(handle_vfs_link_ret, struct dentry *old_dentry,
+	     struct mnt_idmap *idmap, struct inode *dir,
+	     struct dentry *new_dentry, struct inode **delegated_inode, int ret)
+{
+	unsigned long long key = current_key();
+
+	if (!bpf_map_lookup_elem(&pending_link, &key))
+		return 0;
+	bpf_map_delete_elem(&pending_link, &key);
+	if (ret >= 0)
+		emit_link(old_dentry, new_dentry);
+	return 0;
+}
+
+SEC("fentry/d_instantiate_new")
+int BPF_PROG(handle_d_instantiate_new, struct dentry *dentry,
 	     struct inode *inode)
 {
-	return create_instantiated(dentry, inode);
+	return instantiated(dentry, inode);
+}
+
+SEC("fentry/d_instantiate")
+int BPF_PROG(handle_d_instantiate, struct dentry *dentry, struct inode *inode)
+{
+	return instantiated(dentry, inode);
 }
 
 // Sends the CREATE that no lock-held hook handled, after the lock is released.
@@ -832,6 +1189,58 @@ int BPF_PROG(handle_do_file_open, int dfd, void *pathname, void *op,
 	return open_exit(file);
 }
 
+/*
+ * mknod(2) of a regular file. The arguments of vfs_create() changed in Linux 7.0,
+ * so the dentry is fetched by the position that the loader found in BTF.
+ */
+SEC("fexit/vfs_create")
+int handle_vfs_create_ret(unsigned long long *ctx)
+{
+	struct dentry *dentry;
+	__u64 arg = 0;
+	__u64 ret = 0;
+
+	if (bpf_get_func_ret(ctx, &ret) < 0 || (int)ret < 0 || filtered_out())
+		return 0;
+	if (bpf_get_func_arg(ctx, vfs_create_dentry_arg, &arg) < 0) {
+		count_error(SD_VFS_ERROR_INTERNAL, 1);
+		return 0;
+	}
+	dentry = (struct dentry *)arg;
+	if (dentry)
+		emit_create(dentry, BPF_CORE_READ(dentry, d_inode));
+	return 0;
+}
+
+SEC("fentry/vfs_symlink")
+int BPF_PROG(handle_vfs_symlink, struct mnt_idmap *idmap, struct inode *dir,
+	     struct dentry *dentry, const char *target)
+{
+	unsigned long long value = (unsigned long long)target;
+	unsigned long long key = current_key();
+
+	if (!filtered_out() &&
+	    bpf_map_update_elem(&pending_symlink, &key, &value, BPF_ANY) < 0)
+		count_error(SD_VFS_ERROR_INTERNAL, 1);
+	return 0;
+}
+
+// The return value moved in Linux 7.0, which added an argument.
+SEC("fexit/vfs_symlink")
+int BPF_PROG(handle_vfs_symlink_ret, struct mnt_idmap *idmap, struct inode *dir,
+	     struct dentry *dentry, const char *target)
+{
+	unsigned long long key = current_key();
+	__u64 ret = 0;
+
+	if (!bpf_map_lookup_elem(&pending_symlink, &key))
+		return 0;
+	bpf_map_delete_elem(&pending_symlink, &key);
+	if (bpf_get_func_ret(ctx, &ret) == 0 && (int)ret >= 0)
+		emit_symlink(dentry, BPF_CORE_READ(dentry, d_inode), target);
+	return 0;
+}
+
 SEC("fentry/vfs_mkdir")
 int BPF_PROG(handle_vfs_mkdir, struct mnt_idmap *idmap, struct inode *dir,
 	     struct dentry *dentry, umode_t mode)
@@ -841,29 +1250,19 @@ int BPF_PROG(handle_vfs_mkdir, struct mnt_idmap *idmap, struct inode *dir,
 
 static __always_inline int mkdir_ret_common(struct dentry *created, int ok)
 {
+	unsigned long long key = current_key();
 	struct statediff_vfs_pending *p;
 	struct inode *inode;
-	unsigned long long key = current_key();
-	unsigned char tracked = 1;
 
 	p = bpf_map_lookup_elem(&pending_mkdir, &key);
-	if (p && ok) {
-		/*
-		 * The mode argument is the requested mode, not the created one:
-		 * current_umask() is applied by do_mkdirat() only when
-		 * !IS_POSIXACL, so on ext4 it is applied later, inside
-		 * posix_acl_create(). The created inode's i_mode is therefore
-		 * the only authority, as is already relied on for CREATE.
-		 */
-		inode = BPF_CORE_READ(created, d_inode);
-		if (inode)
-			p->mode = BPF_CORE_READ(inode, i_mode);
-		if (dentry_to_key(created, &p->object) &&
-		    bpf_map_update_elem(&tracked_dirs, &p->object, &tracked,
-					BPF_ANY) < 0)
-			count_error(SD_VFS_ERROR_INTERNAL, 1);
-	}
-	return emit_pending_event(&pending_mkdir, ok ? 0 : -1);
+	if (!p)
+		return 0;
+	inode = ok ? BPF_CORE_READ(created, d_inode) : 0;
+	if (inode)
+		mkdir_done(p, inode);
+	else
+		bpf_map_delete_elem(&pending_mkdir, &key);
+	return 0;
 }
 
 /*
@@ -938,6 +1337,8 @@ static __always_inline void emit_write_bytes(struct statediff_vfs_pending *p,
 {
 	struct statediff_vfs_event_storage *storage;
 	struct statediff_vfs_event *e;
+	unsigned long long *busy;
+	int lost;
 	unsigned long long emitted = p->emitted;
 	unsigned long long next_emitted;
 	unsigned int data_len;
@@ -963,16 +1364,16 @@ static __always_inline void emit_write_bytes(struct statediff_vfs_pending *p,
 			return;
 		}
 
-		storage = get_event_scratch();
+		storage = claim_event_scratch(&busy);
 		if (!storage) {
-			count_error(SD_VFS_ERROR_WRITE_BYTES_DROPPED,
-				    end - emitted);
-			count_error(SD_VFS_ERROR_INTERNAL, 1);
+			emit_write_readback((struct file *)p->target_ptr,
+					    base + emitted, end - emitted);
 			return;
 		}
 		e = (struct statediff_vfs_event *)storage;
 
 		if (read_user_chunk(storage, data_len, p->buf + emitted) < 0) {
+			release_event_scratch(busy);
 			count_error(SD_VFS_ERROR_WRITE_BYTES_DROPPED, data_len);
 			count_error(SD_VFS_ERROR_PAYLOAD_READ, 1);
 			return;
@@ -987,9 +1388,11 @@ static __always_inline void emit_write_bytes(struct statediff_vfs_pending *p,
 		    i == STATEDIFF_VFS_MAX_WRITE_CHUNKS - 1)
 			e->flags |= SD_VFS_EVENT_F_TRUNCATED;
 
-		if (bpf_ringbuf_output(&rb, storage,
-				       STATEDIFF_VFS_EVENT_HEADER_LEN + data_len,
-				       0) < 0) {
+		lost = bpf_ringbuf_output(&rb, storage,
+					  STATEDIFF_VFS_EVENT_HEADER_LEN + data_len,
+					  0) < 0;
+		release_event_scratch(busy);
+		if (lost) {
 			count_error(SD_VFS_ERROR_RINGBUF_DROP, 1);
 			count_error(SD_VFS_ERROR_WRITE_BYTES_DROPPED,
 				    end - emitted);
@@ -1049,6 +1452,8 @@ static long writev_emit_seg(unsigned int i, void *data)
 	struct statediff_vfs_pending *p;
 	struct statediff_vfs_event_storage *storage;
 	struct statediff_vfs_event *e;
+	unsigned long long *busy;
+	int lost;
 	const struct iovec *vec;
 	struct iovec seg;
 	unsigned long long seg_start;
@@ -1090,15 +1495,18 @@ static long writev_emit_seg(unsigned int i, void *data)
 	if (!chunk || chunk > STATEDIFF_VFS_MAX_WRITE_DATA_LEN)
 		return 1;
 
-	storage = get_event_scratch();
+	storage = claim_event_scratch(&busy);
 	if (!storage) {
-		count_error(SD_VFS_ERROR_INTERNAL, 1);
-		return 1;
+		emit_write_readback((struct file *)p->target_ptr, c->base + from,
+				    len);
+		p->emitted = to;
+		return 0;
 	}
 	e = (struct statediff_vfs_event *)storage;
 
 	if (read_user_chunk(storage, chunk,
 			    (const char *)seg.iov_base + (from - seg_start)) < 0) {
+		release_event_scratch(busy);
 		count_error(SD_VFS_ERROR_PAYLOAD_READ, 1);
 		return 1;
 	}
@@ -1110,8 +1518,11 @@ static long writev_emit_seg(unsigned int i, void *data)
 	if (truncated)
 		e->flags |= SD_VFS_EVENT_F_TRUNCATED;
 
-	if (bpf_ringbuf_output(&rb, storage,
-				       STATEDIFF_VFS_EVENT_HEADER_LEN + chunk, 0) < 0) {
+	lost = bpf_ringbuf_output(&rb, storage,
+				  STATEDIFF_VFS_EVENT_HEADER_LEN + chunk,
+				  0) < 0;
+	release_event_scratch(busy);
+	if (lost) {
 		count_error(SD_VFS_ERROR_RINGBUF_DROP, 1);
 		return 1;
 	}
@@ -1152,6 +1563,40 @@ static __always_inline void emit_writev_bytes(struct statediff_vfs_pending *p,
 }
 
 /*
+ * libaio writes are captured by the io_submit_one() hooks, unless those did not
+ * recognize the request, as with 32-bit programs.
+ */
+static __always_inline int is_captured_aio(struct kiocb *iocb)
+{
+	unsigned long long cookie;
+
+	if ((const void *)BPF_CORE_READ(iocb, ki_complete) != &aio_complete_rw)
+		return 0;
+	cookie = BPF_CORE_READ((struct aio_kiocb *)iocb, ki_res.obj);
+	return bpf_map_lookup_elem(&dio_inflight, &cookie) != 0;
+}
+
+/*
+ * A buffered write that did not come from write(2) or writev(2): io_uring,
+ * splice, sendfile, and copy_file_range. Its source may be kernel memory or
+ * already released, but the page cache has the bytes.
+ */
+static __always_inline int write_unannounced(struct kiocb *iocb, long long ret)
+{
+	unsigned long long end = BPF_CORE_READ(iocb, ki_pos);
+
+	// No PID filter: direct writes complete in whatever thread is running.
+	if (is_captured_aio(iocb))
+		return 0;
+	if (end < (unsigned long long)ret) {
+		count_error(SD_VFS_ERROR_INTERNAL, 1);
+		return 0;
+	}
+	emit_readback(BPF_CORE_READ(iocb, ki_filp), end - ret, ret);
+	return 0;
+}
+
+/*
  * Runs at the exit of the function that copied `ret` bytes into the page cache,
  * with the inode lock held. ki_pos has already been advanced past those bytes.
  *
@@ -1177,10 +1622,10 @@ static __always_inline int write_locked(struct kiocb *iocb,
 		p = bpf_map_lookup_elem(&pending_writev, &key);
 		vectored = 1;
 	}
-	if (!p || !p->lock_ordered)
-		return 0;
 	file = BPF_CORE_READ(iocb, ki_filp);
-	if ((unsigned long long)file != p->target_ptr)
+	if (!p || (unsigned long long)file != p->target_ptr)
+		return write_unannounced(iocb, ret);
+	if (!p->lock_ordered)
 		return 0;
 
 	consumed = BPF_CORE_READ(iter, iov_offset);
@@ -1255,6 +1700,81 @@ int BPF_PROG(handle_iomap_buffered_write_ret, struct kiocb *iocb,
 	if (bpf_get_func_ret(ctx, &ret) < 0)
 		return 0;
 	return write_locked(iocb, iter, (long long)ret);
+}
+
+/*
+ * The same for direct writes, which bypass the page cache. This runs in the
+ * writing thread, a kernel worker, or softirq. ki_pos is advanced inside the
+ * function, and the function frees `dio`, so the kiocb is saved at entry.
+ */
+SEC("fentry/iomap_dio_complete")
+int BPF_PROG(handle_iomap_dio_complete, struct iomap_dio *dio)
+{
+	unsigned long long key = (unsigned long long)dio;
+	unsigned long long iocb = (unsigned long long)BPF_CORE_READ(dio, iocb);
+
+	if (!(BPF_CORE_READ((struct kiocb *)iocb, ki_flags) & IOCB_WRITE) &&
+	    !(BPF_CORE_READ(dio, flags) & IOMAP_DIO_WRITE))
+		return 0;
+	if (bpf_map_update_elem(&dio_iocbs, &key, &iocb, BPF_ANY) < 0)
+		count_error(SD_VFS_ERROR_INTERNAL, 1);
+	return 0;
+}
+
+SEC("fexit/iomap_dio_complete")
+int BPF_PROG(handle_iomap_dio_complete_ret, struct iomap_dio *dio, long ret)
+{
+	unsigned long long key = (unsigned long long)dio;
+	unsigned long long thread = current_key();
+	struct statediff_vfs_pending *p;
+	unsigned long long *saved;
+	struct kiocb *iocb;
+	struct file *file;
+
+	saved = bpf_map_lookup_elem(&dio_iocbs, &key);
+	if (!saved)
+		return 0;
+	iocb = (struct kiocb *)*saved;
+	bpf_map_delete_elem(&dio_iocbs, &key);
+	if (ret <= 0)
+		return 0;
+
+	// A synchronous write completes in its own thread.
+	if (!BPF_CORE_READ(iocb, ki_complete)) {
+		file = BPF_CORE_READ(iocb, ki_filp);
+		p = bpf_map_lookup_elem(&pending_write, &thread);
+		if (!p)
+			p = bpf_map_lookup_elem(&pending_writev, &thread);
+		if (p && p->target_ptr == (unsigned long long)file)
+			return 0;
+	}
+	return write_unannounced(iocb, ret);
+}
+
+/*
+ * Reflinks share blocks between files, so no data passes through the write path.
+ * copy_file_range() may also end up here, on filesystems that support it.
+ */
+SEC("fexit/vfs_clone_file_range")
+int BPF_PROG(handle_clone_file_range_ret, struct file *file_in, loff_t pos_in,
+	     struct file *file_out, loff_t pos_out, loff_t len,
+	     unsigned int remap_flags, loff_t ret)
+{
+	if (ret > 0 && !filtered_out())
+		emit_readback(file_out, pos_out, ret);
+	return 0;
+}
+
+SEC("fexit/vfs_copy_file_range")
+int BPF_PROG(handle_copy_file_range_ret, struct file *file_in, loff_t pos_in,
+	     struct file *file_out, loff_t pos_out, size_t len,
+	     unsigned int flags, ssize_t ret)
+{
+	// Without reflinks the copy is a splice, which was captured on its way.
+	if (ret > 0 && !filtered_out() &&
+	    BPF_CORE_READ(file_in, f_op, remap_file_range))
+		emit_readback(file_out, pos_out, ret);
+	return 0;
 }
 
 /*
@@ -1350,8 +1870,12 @@ static __always_inline void release_missed(void *map, unsigned long long *key)
 {
 	struct statediff_vfs_pending *p = bpf_map_lookup_elem(map, key);
 
-	if (p)
-		release_reservation(p);
+	if (!p)
+		return;
+	// Nothing was sent for that call, and its result is unknown.
+	if (!p->emitted)
+		count_error(SD_VFS_ERROR_INTERNAL, 1);
+	release_reservation(p);
 }
 
 /*
@@ -1508,15 +2032,15 @@ int BPF_PROG(handle_vfs_write_ret, struct file *file, const char *buf,
  * ->write_iter via do_writev() -> vfs_writev() -> do_iter_write(), all of which
  * are static (inlined) on this kernel and so invisible to fentry. vfs_writev()
  * is the one symbol that still resolves in kallsyms, and it carries the raw
- * user iovec, so attach a k(ret)probe there -- otherwise vectored writes (e.g.
+ * user iovec, so attach there -- otherwise vectored writes (e.g.
  * PostgreSQL flushing multiple WAL pages with pwritev) are silently missed and
  * replay leaves those files empty. The entry probe only stashes the iovec
  * pointer, the file-position pointer, and the segment count, because the exit
  * probe sees nothing but the return value.
  */
-SEC("kprobe/vfs_writev")
-int BPF_KPROBE(handle_vfs_writev, struct file *file, const struct iovec *vec,
-	       unsigned long vlen, loff_t *pos)
+static __always_inline int writev_entry(struct file *file,
+					const struct iovec *vec,
+					unsigned long vlen, loff_t *pos)
 {
 	unsigned long long key = current_key();
 	struct statediff_vfs_pending *p;
@@ -1537,8 +2061,7 @@ int BPF_KPROBE(handle_vfs_writev, struct file *file, const struct iovec *vec,
 	return 0;
 }
 
-SEC("kretprobe/vfs_writev")
-int BPF_KRETPROBE(handle_vfs_writev_ret, ssize_t ret)
+static __always_inline int writev_exit(long long ret)
 {
 	unsigned long long key = current_key();
 	struct statediff_vfs_pending *p;
@@ -1557,6 +2080,41 @@ int BPF_KRETPROBE(handle_vfs_writev_ret, ssize_t ret)
 	release_reservation(p);
 	bpf_map_delete_elem(&pending_writev, &key);
 	return 0;
+}
+
+/*
+ * Used when BTF describes vfs_writev(). Unlike a kretprobe, fexit is never
+ * skipped when many calls block at once.
+ */
+SEC("fentry/vfs_writev")
+int BPF_PROG(handle_vfs_writev_fentry, struct file *file,
+	     const struct iovec *vec, unsigned long vlen, loff_t *pos)
+{
+	return writev_entry(file, vec, vlen, pos);
+}
+
+SEC("fexit/vfs_writev")
+int BPF_PROG(handle_vfs_writev_fexit, struct file *file,
+	     const struct iovec *vec, unsigned long vlen, loff_t *pos)
+{
+	__u64 ret = 0;
+
+	if (bpf_get_func_ret(ctx, &ret) < 0)
+		return 0;
+	return writev_exit((long long)ret);
+}
+
+SEC("kprobe/vfs_writev")
+int BPF_KPROBE(handle_vfs_writev, struct file *file, const struct iovec *vec,
+	       unsigned long vlen, loff_t *pos)
+{
+	return writev_entry(file, vec, vlen, pos);
+}
+
+SEC("kretprobe/vfs_writev")
+int BPF_KRETPROBE(handle_vfs_writev_ret, ssize_t ret)
+{
+	return writev_exit(ret);
 }
 
 /*
@@ -1600,14 +2158,10 @@ int BPF_PROG(handle_do_truncate, struct mnt_idmap *idmap, struct dentry *dentry,
 
 /*
  * do_truncate() holds the inode lock only around notify_change(), so TRUNCATE is
- * sent when that returns. chmod, chown, and utimes come through here too, but
- * without a pending truncate they are ignored. Removing the pending entry is
- * what keeps fexit/do_truncate from sending the event again.
+ * sent when that returns. Removing the pending entry is what keeps
+ * fexit/do_truncate from sending the event again.
  */
-SEC("fexit/notify_change")
-int BPF_PROG(handle_notify_change_ret, struct mnt_idmap *idmap,
-	     struct dentry *dentry, struct iattr *attr,
-	     struct inode **delegated_inode, int ret)
+static __always_inline void truncate_locked(struct dentry *dentry, int ret)
 {
 	unsigned long long key = current_key();
 	struct statediff_vfs_pending *p;
@@ -1615,14 +2169,83 @@ int BPF_PROG(handle_notify_change_ret, struct mnt_idmap *idmap,
 	p = bpf_map_lookup_elem(&pending_truncate, &key);
 	if (!p || !p->lock_ordered ||
 	    p->target_ptr != (unsigned long long)dentry)
-		return 0;
+		return;
 
 	if (ret < 0 || inode_unlinked(BPF_CORE_READ(dentry, d_inode)) ||
 	    !refresh_target(dentry, p)) {
 		bpf_map_delete_elem(&pending_truncate, &key);
-		return 0;
+		return;
 	}
-	return emit_pending_event(&pending_truncate, ret);
+	emit_pending_event(&pending_truncate, ret);
+}
+
+// Emit a CHOWN or a CHMOD with the values that the inode has now.
+static __always_inline void emit_attr(unsigned int op, struct dentry *dentry,
+				      struct inode *inode)
+{
+	struct statediff_vfs_pending *p;
+	struct statediff_vfs_event *e;
+
+	p = get_scratch(op);
+	if (!p)
+		return;
+	if (!inode_to_key(inode, &p->object))
+		return;
+	if (dentry_parent_key(dentry, &p->parent) &&
+	    dir_is_tracked(&p->parent)) {
+		if (!read_dentry_name(dentry, p->name)) {
+			count_error(SD_VFS_ERROR_PATH_READ, 1);
+			return;
+		}
+		p->flags = gone_flag(dentry);
+	} else if (!inode_is_dir(inode) || !dir_is_tracked(&p->object)) {
+		return;
+	}
+	// Otherwise it is the root of the tree. The name stays empty.
+
+	p->mode = BPF_CORE_READ(inode, i_mode);
+	set_owner(p, inode);
+	e = reserve_empty_event();
+	if (!e) {
+		count_error(SD_VFS_ERROR_RINGBUF_DROP, 1);
+		return;
+	}
+	fill_common(e, p, 0);
+	bpf_ringbuf_submit(e, 0);
+}
+
+/*
+ * chmod, chown, and utimes come through here as well as truncate. A chown or a
+ * write can also clear the setuid bit, which the kernel turns into ATTR_MODE.
+ */
+SEC("fexit/notify_change")
+int BPF_PROG(handle_notify_change_ret, struct mnt_idmap *idmap,
+	     struct dentry *dentry, struct iattr *attr,
+	     struct inode **delegated_inode, int ret)
+{
+	unsigned int valid;
+	struct inode *inode;
+	umode_t type;
+
+	truncate_locked(dentry, ret);
+
+	if (ret < 0 || filtered_out())
+		return 0;
+	valid = BPF_CORE_READ(attr, ia_valid);
+	if (!(valid & (ATTR_MODE | ATTR_UID | ATTR_GID)))
+		return 0;
+	inode = BPF_CORE_READ(dentry, d_inode);
+	if (!inode || inode_unlinked(inode))
+		return 0;
+	// Sockets and other special files are not captured in the first place.
+	type = BPF_CORE_READ(inode, i_mode) & S_IFMT;
+	if (type != S_IFREG && type != S_IFDIR && type != S_IFLNK)
+		return 0;
+	if (valid & (ATTR_UID | ATTR_GID))
+		emit_attr(SD_VFS_OP_CHOWN, dentry, inode);
+	if ((valid & ATTR_MODE) && type != S_IFLNK)
+		emit_attr(SD_VFS_OP_CHMOD, dentry, inode);
+	return 0;
 }
 
 SEC("fexit/do_truncate")
@@ -1631,12 +2254,17 @@ int BPF_PROG(handle_do_truncate_ret, struct mnt_idmap *idmap,
 	     struct file *filp, int ret)
 {
 	unsigned long long key = current_key();
+	struct statediff_vfs_pending *p;
 
+	p = bpf_map_lookup_elem(&pending_truncate, &key);
+	if (!dentry || !p)
+		return 0;
 	// Replay would recreate a file that has no name left.
-	if (dentry && inode_unlinked(BPF_CORE_READ(dentry, d_inode))) {
+	if (inode_unlinked(BPF_CORE_READ(dentry, d_inode))) {
 		bpf_map_delete_elem(&pending_truncate, &key);
 		return 0;
 	}
+	p->flags |= gone_flag(dentry);
 	return emit_pending_event(&pending_truncate, ret);
 }
 
@@ -1734,7 +2362,7 @@ int BPF_PROG(handle_file_modified_ret, struct file *file, int ret)
 	fill_common(e, p, 0);
 	e->mode = 0;
 	e->cookie = key;
-	e->flags = SD_VFS_EVENT_F_TENTATIVE;
+	e->flags |= SD_VFS_EVENT_F_TENTATIVE;
 	if (p->mode) {
 		e->op = SD_VFS_OP_ZERO_RANGE;
 		if (p->mode & FALLOC_FL_KEEP_SIZE)
@@ -1790,10 +2418,11 @@ int BPF_PROG(handle_vfs_fallocate_ret, struct file *file, int mode,
 		bpf_map_delete_elem(&pending_fallocate, &key);
 		return 0;
 	}
+	p->flags = gone_flag(BPF_CORE_READ(file, f_path.dentry));
 	if (p->mode != 0) {
 		p->op = SD_VFS_OP_ZERO_RANGE;
-		p->flags = p->mode & FALLOC_FL_KEEP_SIZE ?
-			SD_VFS_ZERO_RANGE_F_KEEP_SIZE : 0;
+		if (p->mode & FALLOC_FL_KEEP_SIZE)
+			p->flags |= SD_VFS_ZERO_RANGE_F_KEEP_SIZE;
 		p->mode = 0;
 		return emit_pending_event(&pending_fallocate, ret);
 	}
@@ -1821,6 +2450,14 @@ SEC("fexit/vfs_unlink")
 int BPF_PROG(handle_vfs_unlink_ret, struct mnt_idmap *idmap, struct inode *dir,
 	     struct dentry *dentry, struct inode **delegated_inode, int ret)
 {
+	unsigned long long key = current_key();
+	struct statediff_vfs_pending *p;
+
+	// The caller of vfs_unlink() keeps the inode alive until it returns.
+	p = bpf_map_lookup_elem(&pending_unlink, &key);
+	if (p && ret >= 0 &&
+	    inode_unlinked((struct inode *)p->target_ptr))
+		p->flags |= SD_VFS_EVENT_F_LAST_LINK;
 	return emit_pending_event(&pending_unlink, ret);
 }
 
@@ -1877,6 +2514,7 @@ int BPF_PROG(handle_vfs_rename, struct renamedata *rd)
 	struct statediff_vfs_pending *p;
 	struct dentry *old_dentry;
 	struct dentry *new_dentry;
+	struct inode *inode;
 	int old_tracked;
 	int new_tracked;
 
@@ -1911,9 +2549,18 @@ int BPF_PROG(handle_vfs_rename, struct renamedata *rd)
 
 	if (!dentry_to_key(old_dentry, &p->object))
 		return 0;
-	p->new_object = p->object;
+	// The file that this rename replaces, if any.
+	inode = BPF_CORE_READ(new_dentry, d_inode);
+	inode_to_key(inode, &p->new_object);
+	p->target_ptr = (unsigned long long)inode;
+	p->source_ptr = (unsigned long long)old_dentry;
 	p->is_dir = dentry_is_dir(old_dentry);
 	p->flags = BPF_CORE_READ(rd, flags);
+	if (!old_tracked)
+		p->flags |= SD_VFS_EVENT_F_FOREIGN;
+	inode = BPF_CORE_READ(old_dentry, d_inode);
+	p->mode = BPF_CORE_READ(inode, i_mode);
+	set_owner(p, inode);
 	if (!read_dentry_name(old_dentry, p->name)) {
 		count_error(SD_VFS_ERROR_PATH_READ, 1);
 		return 0;
@@ -1928,8 +2575,7 @@ int BPF_PROG(handle_vfs_rename, struct renamedata *rd)
 	return 0;
 }
 
-SEC("fexit/vfs_rename")
-int BPF_PROG(handle_vfs_rename_ret, struct renamedata *rd, int ret)
+static __always_inline int rename_done(int ret)
 {
 	struct statediff_vfs_pending *p;
 	unsigned long long key = current_key();
@@ -1955,7 +2601,37 @@ int BPF_PROG(handle_vfs_rename_ret, struct renamedata *rd, int ret)
 				count_error(SD_VFS_ERROR_INTERNAL, 1);
 		}
 	}
+	if (p->target_ptr && inode_unlinked((struct inode *)p->target_ptr))
+		p->flags |= SD_VFS_EVENT_F_LAST_LINK;
 	return emit_pending_event(&pending_rename, ret);
+}
+
+/*
+ * vfs_rename() moves the dentry with the inode still locked. RENAME is sent from
+ * there, because a write that starts right after the unlock is already recorded
+ * under the new name and must not get ahead of it.
+ */
+SEC("fexit/d_move")
+int BPF_PROG(handle_d_move_ret, struct dentry *dentry)
+{
+	unsigned long long key = current_key();
+	struct statediff_vfs_pending *p;
+	struct inode *inode;
+
+	p = bpf_map_lookup_elem(&pending_rename, &key);
+	if (!p)
+		return 0;
+	inode = BPF_CORE_READ(dentry, d_inode);
+	if (p->source_ptr != (unsigned long long)dentry ||
+	    !inode_lock_ordered(inode))
+		return 0;
+	return rename_done(0);
+}
+
+SEC("fexit/vfs_rename")
+int BPF_PROG(handle_vfs_rename_ret, struct renamedata *rd, int ret)
+{
+	return rename_done(ret);
 }
 
 /*
@@ -1966,22 +2642,15 @@ int BPF_PROG(handle_vfs_rename_ret, struct renamedata *rd, int ret)
  * can pread() those bytes at capture time. security_mmap_file() is the LSM
  * chokepoint every mmap(2) passes through, carrying the file plus prot/flags.
  */
-SEC("fentry/security_mmap_file")
-int BPF_PROG(handle_security_mmap_file, struct file *file, unsigned long prot,
-	     unsigned long flags)
+static __always_inline int track_mapping(struct file *file)
 {
 	struct statediff_vfs_pending *p;
 	struct statediff_vfs_event *e;
 	struct dentry *dentry;
 	struct inode *inode;
-	unsigned long mtype = flags & MAP_TYPE;
 	unsigned char tracked = 1;
 	umode_t mode;
 
-	if (!file || !(prot & PROT_WRITE))
-		return 0;
-	if (mtype != MAP_SHARED && mtype != MAP_SHARED_VALIDATE)
-		return 0;
 	if (filtered_out())
 		return 0;
 
@@ -2008,6 +2677,8 @@ int BPF_PROG(handle_security_mmap_file, struct file *file, unsigned long prot,
 		return 0;
 	}
 
+	p->flags = gone_flag(dentry);
+
 	if (bpf_map_update_elem(&mmap_files, &p->object, &tracked, BPF_ANY) < 0) {
 		count_error(SD_VFS_ERROR_INTERNAL, 1);
 		return 0;
@@ -2021,6 +2692,33 @@ int BPF_PROG(handle_security_mmap_file, struct file *file, unsigned long prot,
 	fill_common(e, p, 0);
 	bpf_ringbuf_submit(e, 0);
 	return 0;
+}
+
+SEC("fentry/security_mmap_file")
+int BPF_PROG(handle_security_mmap_file, struct file *file, unsigned long prot,
+	     unsigned long flags)
+{
+	unsigned long mtype = flags & MAP_TYPE;
+
+	if (!file || !(prot & PROT_WRITE))
+		return 0;
+	if (mtype != MAP_SHARED && mtype != MAP_SHARED_VALIDATE)
+		return 0;
+	return track_mapping(file);
+}
+
+// A read-only shared mapping can be made writable later.
+SEC("fentry/security_file_mprotect")
+int BPF_PROG(handle_security_file_mprotect, struct vm_area_struct *vma,
+	     unsigned long reqprot, unsigned long prot)
+{
+	struct file *file;
+
+	if (!(prot & PROT_WRITE) ||
+	    !(BPF_CORE_READ(vma, vm_flags) & VM_SHARED))
+		return 0;
+	file = BPF_CORE_READ(vma, vm_file);
+	return file ? track_mapping(file) : 0;
 }
 
 /*
@@ -2125,7 +2823,7 @@ int BPF_PROG(handle_folio_start_writeback, struct folio *folio, bool keep_write)
 	host = BPF_CORE_READ(mapping, host);
 	if (!inode_to_key(host, &key))
 		return 0;
-	if (!bpf_map_lookup_elem(&mmap_files, &key))
+	if (!bpf_map_lookup_elem(&mmap_files, &key) || inode_unlinked(host))
 		return 0;
 
 	p = get_scratch(SD_VFS_OP_WRITEBACK);
@@ -2166,23 +2864,58 @@ int BPF_PROG(handle_folio_start_writeback, struct folio *folio, bool keep_write)
  * aio_write gave for free, both resolved at completion.
  *   - No struct file* (only a raw fd). The path is resolved from kiocb->ki_filp
  *     in aio_complete_rw, where it is still valid.
- *   - No kiocb yet (req is allocated later). The cookie is the *user iocb
- *     pointer*, which __io_submit_one stores into aio_kiocb.ki_res.obj before
- *     issuing the op, so aio_complete_rw recovers it from the kiocb.
+ *   - No kiocb yet (req is allocated later). The request is found by the *user
+ *     iocb pointer*, which __io_submit_one stores into aio_kiocb.ki_res.obj
+ *     before issuing the op, so aio_complete_rw recovers it from the kiocb.
  *
- * Entry only registers the user-iocb cookie. Exit runs after the kernel has
- * imported the IOCB/iovec and faulted or pinned the write payload, so that is
- * where the non-faulting BPF reads and DIO_SUBMIT events happen. Completion may
- * run before exit for a synchronous write, so DIO_SUBMIT_DONE explicitly ends
- * staging and userspace waits for both DONE and COMPLETE in either order.
+ * Entry only registers the request. Exit runs after the kernel has imported the
+ * IOCB/iovec and faulted or pinned the write payload, so that is where the
+ * non-faulting BPF reads and DIO_SUBMIT events happen.
+ *
+ * The request can complete before exit, always for a buffered write and now and
+ * then for a direct one. From then on the service may reuse the iocb and the
+ * buffer, so whatever exit reads there cannot be trusted. The completion then
+ * asks for a read-back of the range instead, and exit takes the staged bytes back
+ * with DIO_DROP. The state in dio_inflight decides which of the two comes first.
  */
+
+// Not an error. The other arguments of dio_error() are enum statediff_vfs_error.
+#define DIO_NO_SCRATCH 0xffffU
+
+/*
+ * Count that a payload could not be staged. That is no loss if the request has
+ * completed in the meantime. It is a separate function to keep its branches out
+ * of the loop over the segments.
+ */
+static __noinline int dio_error(unsigned long long id, unsigned int error)
+{
+	unsigned long long key = current_key();
+	unsigned long long *iocb = bpf_map_lookup_elem(&staging_aio, &key);
+	unsigned long long *value;
+
+	value = iocb ? bpf_map_lookup_elem(&dio_inflight, iocb) : 0;
+	if (!value || *value != (id << DIO_STATE_BITS | DIO_SUBMITTING))
+		return 0;
+	if (error == DIO_NO_SCRATCH)
+		__sync_val_compare_and_swap(
+			value, id << DIO_STATE_BITS | DIO_SUBMITTING,
+			id << DIO_STATE_BITS | DIO_NOT_STAGED);
+	else if (error == SD_VFS_ERROR_DIO_IOCB_READ)
+		count_error(SD_VFS_ERROR_DIO_IOCB_READ, 1);
+	else if (error == SD_VFS_ERROR_DIO_IOVEC_READ)
+		count_error(SD_VFS_ERROR_DIO_IOVEC_READ, 1);
+	else if (error == SD_VFS_ERROR_DIO_PAYLOAD_READ)
+		count_error(SD_VFS_ERROR_DIO_PAYLOAD_READ, 1);
+	else
+		count_error(SD_VFS_ERROR_INTERNAL, 1);
+	return 0;
+}
 
 /*
  * Stage one DIO segment by copying [base, base+len) from the submitter's buffer
- * into the per-CPU event_scratch and ship it as a DIO_SUBMIT event tagged with
- * the kiocb cookie and absolute file offset. Returns bytes emitted, 0 on any
- * failure (tallied as loss so userspace refuses a partial batch). Mirrors the
- * vfs_write staging path, including the > STATEDIFF_VFS_MAX_WRITE_DATA_LEN clamp.
+ * into a buffer of event_scratch and ship it as a DIO_SUBMIT event tagged with
+ * the request id and absolute file offset. Returns bytes emitted, or 0 on any
+ * failure, which is counted here. Mirrors the vfs_write staging path, including the > STATEDIFF_VFS_MAX_WRITE_DATA_LEN clamp.
  */
 static __always_inline unsigned int dio_emit_one(struct statediff_vfs_pending *p,
 						 unsigned long long cookie,
@@ -2192,6 +2925,8 @@ static __always_inline unsigned int dio_emit_one(struct statediff_vfs_pending *p
 {
 	struct statediff_vfs_event_storage *storage;
 	struct statediff_vfs_event *e;
+	unsigned long long *busy;
+	int lost;
 	unsigned int chunk;
 	int truncated;
 
@@ -2202,15 +2937,16 @@ static __always_inline unsigned int dio_emit_one(struct statediff_vfs_pending *p
 	if (!chunk || chunk > STATEDIFF_VFS_MAX_WRITE_DATA_LEN)
 		return 0;
 
-	storage = get_event_scratch();
+	storage = claim_event_scratch(&busy);
 	if (!storage) {
-		count_error(SD_VFS_ERROR_INTERNAL, 1);
+		dio_error(cookie, DIO_NO_SCRATCH);
 		return 0;
 	}
 	e = (struct statediff_vfs_event *)storage;
 
 	if (read_user_chunk(storage, chunk, base) < 0) {
-		count_error(SD_VFS_ERROR_DIO_PAYLOAD_READ, 1);
+		release_event_scratch(busy);
+		dio_error(cookie, SD_VFS_ERROR_DIO_PAYLOAD_READ);
 		return 0;
 	}
 
@@ -2222,8 +2958,11 @@ static __always_inline unsigned int dio_emit_one(struct statediff_vfs_pending *p
 	if (truncated)
 		e->flags |= SD_VFS_EVENT_F_TRUNCATED;
 
-	if (bpf_ringbuf_output(&rb, storage,
-				       STATEDIFF_VFS_EVENT_HEADER_LEN + chunk, 0) < 0) {
+	lost = bpf_ringbuf_output(&rb, storage,
+				  STATEDIFF_VFS_EVENT_HEADER_LEN + chunk,
+				  0) < 0;
+	release_event_scratch(busy);
+	if (lost) {
 		count_error(SD_VFS_ERROR_RINGBUF_DROP, 1);
 		return 0;
 	}
@@ -2254,7 +2993,7 @@ static long dio_emit_seg(unsigned int i, void *data)
 	unsigned int got;
 
 	if (bpf_probe_read_user(&seg, sizeof(seg), &c->iov[i]) < 0) {
-		count_error(SD_VFS_ERROR_DIO_IOVEC_READ, 1);
+		dio_error(c->cookie, SD_VFS_ERROR_DIO_IOVEC_READ);
 		c->failed = 1;
 		return 1;
 	}
@@ -2278,7 +3017,7 @@ static long dio_emit_seg(unsigned int i, void *data)
  * same currency every other op speaks -- and userspace resolves it to a tree-
  * relative path. An untracked parent leaves the name empty, telling userspace to
  * drop the staged bytes. The event is built directly in the ring buffer, NOT via
- * the shared per-CPU `scratch` map, because this hook can run in softirq (async
+ * the `scratch` entry of the thread, because this hook can run in softirq (async
  * O_DIRECT) and must not race a task-context program mid-scratch. Only kernel
  * reads and a hash lookup happen here, all softirq-safe.
  */
@@ -2287,6 +3026,7 @@ static __always_inline void dio_emit_complete(struct kiocb *kiocb,
 					      long long res)
 {
 	struct statediff_vfs_inode_key parent = {};
+	struct statediff_vfs_inode_key object = {};
 	struct statediff_vfs_event *e;
 	struct file *file;
 	struct dentry *dentry;
@@ -2295,8 +3035,14 @@ static __always_inline void dio_emit_complete(struct kiocb *kiocb,
 
 	file = BPF_CORE_READ(kiocb, ki_filp);
 	dentry = file ? BPF_CORE_READ(file, f_path.dentry) : 0;
-	if (dentry && dentry_parent_key(dentry, &parent) &&
-	    dir_is_tracked(&parent)) {
+	/*
+	 * A deleted file leaves the name empty too. The event must still be sent,
+	 * or the staged write would wait forever and clash with the next one that
+	 * uses the same iocb.
+	 */
+	if (dentry && !write_target_unlinked(file) &&
+	    dentry_parent_key(dentry, &parent) && dir_is_tracked(&parent)) {
+		inode_to_key(BPF_CORE_READ(file, f_inode), &object);
 		have_name = read_dentry_name(dentry, name);
 		if (!have_name)
 			count_error(SD_VFS_ERROR_PATH_READ, 1);
@@ -2313,115 +3059,148 @@ static __always_inline void dio_emit_complete(struct kiocb *kiocb,
 	e->cookie = cookie;
 	if (have_name) {
 		e->parent = parent;
+		e->object = object;
+		e->flags = gone_flag(dentry);
 		__builtin_memcpy(e->name, name, sizeof(name));
 	}
 	bpf_ringbuf_submit(e, 0);
 }
 
 /*
- * Entry side. Register the user-iocb pointer before the kernel touches its user
- * memory. We intentionally do not inspect the IOCB here, because
- * bpf_probe_read_user() cannot fault and this is the point at which its page may
- * still be absent. aio_complete_rw filters candidates with IOCB_WRITE from the
- * kernel kiocb, while fexit filters them from the now-faulted user IOCB. compat (32-bit) IOCBs have
- * a different layout and are skipped.
+ * Entry side. Register the request before the kernel touches its user memory. We
+ * intentionally do not inspect the IOCB here, because bpf_probe_read_user()
+ * cannot fault and this is the point at which its page may still be absent.
+ * aio_complete_rw filters candidates with IOCB_WRITE from the kernel kiocb, while
+ * fexit filters them from the now-faulted user IOCB. compat (32-bit) IOCBs have a
+ * different layout and are skipped.
  */
 SEC("fentry/io_submit_one")
 int BPF_PROG(handle_io_submit_one, struct kioctx *ioctx, struct iocb *user_iocb,
 	     bool compat)
 {
-	unsigned char one = 1;
-	unsigned long long cookie;
+	unsigned long long iocb = (unsigned long long)user_iocb;
+	unsigned long long key = current_key();
+	unsigned long long value;
+	unsigned long long id;
 
 	if (filtered_out() || !user_iocb || compat)
 		return 0;
 
-	cookie = (unsigned long long)user_iocb;
-	if (bpf_map_update_elem(&dio_inflight, &cookie, &one, BPF_ANY) < 0)
+	id = __sync_fetch_and_add(&dio_last_id, 1) + 1;
+	value = id << DIO_STATE_BITS | DIO_SUBMITTING;
+	if (bpf_map_update_elem(&dio_inflight, &iocb, &value, BPF_ANY) < 0 ||
+	    bpf_map_update_elem(&pending_aio, &key, &id, BPF_ANY) < 0)
 		count_error(SD_VFS_ERROR_INTERNAL, 1);
 	return 0;
 }
 
 /*
- * Exit side. A successful native-AIO write has already passed the kernel's
- * copy/import and, for ext4 iomap direct I/O, GUP. Read and emit its payload now.
- * A synchronous completion may already have removed dio_inflight, so staging
- * must not depend on map membership. DIO_SUBMIT_DONE is emitted only after
- * every segment was captured. Any IOCB, iovec, or payload failure emits
- * DIO_ABORT, removes a still-pending completion gate, and makes userspace reject
- * the batch.
+ * Stage the payload of a write. Returns 1 if there is one, 0 if this is another
+ * kind of request, and -1 if the payload could not be read, which dio_error() has
+ * then counted if it matters. `*emitted` must not decide a branch, or the verifier
+ * would follow its value through every round of the loop in dio_emit_seg().
  */
-SEC("fexit/io_submit_one")
-int BPF_PROG(handle_io_submit_one_exit, struct kioctx *ioctx,
-	     struct iocb *user_iocb, bool compat, int ret)
+static __always_inline int dio_stage(struct iocb *user_iocb,
+				     unsigned long long id,
+				     unsigned long long *emitted)
 {
 	struct statediff_vfs_pending *p;
+	struct dio_seg_ctx c = {};
 	struct iocb ib;
-	unsigned long long cookie = (unsigned long long)user_iocb;
-	unsigned long long emitted = 0;
-
-	if (filtered_out() || !user_iocb || compat)
-		return 0;
-	if (ret < 0) {
-		bpf_map_delete_elem(&dio_inflight, &cookie);
-		return 0;
-	}
 
 	if (bpf_probe_read_user(&ib, sizeof(ib), user_iocb) < 0) {
-		count_error(SD_VFS_ERROR_DIO_IOCB_READ, 1);
-		goto abort;
+		dio_error(id, SD_VFS_ERROR_DIO_IOCB_READ);
+		return -1;
 	}
 	if (ib.aio_lio_opcode != IOCB_CMD_PWRITE &&
-	    ib.aio_lio_opcode != IOCB_CMD_PWRITEV) {
-		bpf_map_delete_elem(&dio_inflight, &cookie);
+	    ib.aio_lio_opcode != IOCB_CMD_PWRITEV)
 		return 0;
-	}
 
 	p = get_scratch(SD_VFS_OP_DIO_SUBMIT);
 	if (!p)
-		goto abort;
+		return -1;
 	p->offset = ib.aio_offset;
 
 	if (ib.aio_lio_opcode == IOCB_CMD_PWRITE) {
 		unsigned int got = 0;
 
 		if (ib.aio_nbytes)
-			got = dio_emit_one(p, cookie, ib.aio_offset,
+			got = dio_emit_one(p, id, ib.aio_offset,
 					   (const void *)ib.aio_buf,
 					   ib.aio_nbytes);
-		if ((unsigned long long)got != ib.aio_nbytes)
-			goto abort;
-		emitted = got;
-	} else {
-		struct dio_seg_ctx c = {};
-		unsigned int segs;
-		long loop_ret;
-
-		if (ib.aio_nbytes > STATEDIFF_VFS_MAX_IOV_SEGS) {
-			count_error(SD_VFS_ERROR_INTERNAL, 1);
-			goto abort;
-		}
-		segs = (unsigned int)ib.aio_nbytes;
-		c.p = p;
-		c.iov = (const struct iovec *)ib.aio_buf;
-		c.cookie = cookie;
-		c.pos = ib.aio_offset;
-		loop_ret = bpf_loop(segs, dio_emit_seg, &c, 0);
-		if (loop_ret < 0 || c.failed) {
-			if (loop_ret < 0)
-				count_error(SD_VFS_ERROR_INTERNAL, 1);
-			goto abort;
-		}
-		emitted = c.emitted;
+		*emitted = got;
+		return (unsigned long long)got == ib.aio_nbytes ? 1 : -1;
 	}
 
-	if (emit_control(SD_VFS_OP_DIO_SUBMIT_DONE, cookie, 0, emitted) < 0)
-		bpf_map_delete_elem(&dio_inflight, &cookie);
-	return 0;
+	if (ib.aio_nbytes > STATEDIFF_VFS_MAX_IOV_SEGS) {
+		dio_error(id, SD_VFS_ERROR_INTERNAL);
+		return -1;
+	}
+	c.p = p;
+	c.iov = (const struct iovec *)ib.aio_buf;
+	c.cookie = id;
+	c.pos = ib.aio_offset;
+	if (bpf_loop((unsigned int)ib.aio_nbytes, dio_emit_seg, &c, 0) < 0) {
+		dio_error(id, SD_VFS_ERROR_INTERNAL);
+		return -1;
+	}
+	*emitted = c.emitted;
+	return c.failed ? -1 : 1;
+}
 
-abort:
-	bpf_map_delete_elem(&dio_inflight, &cookie);
-	emit_control(SD_VFS_OP_DIO_ABORT, cookie, -1, emitted);
+/*
+ * Exit side. A successful native-AIO write has already passed the kernel's
+ * copy/import and, for ext4 iomap direct I/O, GUP. Read and emit its payload now.
+ * DIO_SUBMIT_DONE is emitted only after every segment was captured. Any IOCB,
+ * iovec, or payload failure emits DIO_ABORT and makes userspace reject the batch.
+ */
+SEC("fexit/io_submit_one")
+int BPF_PROG(handle_io_submit_one_exit, struct kioctx *ioctx,
+	     struct iocb *user_iocb, bool compat, int ret)
+{
+	unsigned long long iocb = (unsigned long long)user_iocb;
+	unsigned long long key = current_key();
+	unsigned long long submitting;
+	unsigned long long *value;
+	unsigned long long emitted = 0;
+	unsigned long long id;
+	int staged;
+
+	value = bpf_map_lookup_elem(&pending_aio, &key);
+	if (!value)
+		return 0;
+	id = *value;
+	bpf_map_delete_elem(&pending_aio, &key);
+	if (ret < 0) {
+		// There is no completion after a failed submission.
+		bpf_map_delete_elem(&dio_inflight, &iocb);
+		return 0;
+	}
+
+	submitting = id << DIO_STATE_BITS | DIO_SUBMITTING;
+	value = bpf_map_lookup_elem(&dio_inflight, &iocb);
+	if (!value || *value != submitting)
+		return 0;
+
+	if (bpf_map_update_elem(&staging_aio, &key, &iocb, BPF_ANY) < 0)
+		count_error(SD_VFS_ERROR_INTERNAL, 1);
+	staged = dio_stage(user_iocb, id, &emitted);
+	bpf_map_delete_elem(&staging_aio, &key);
+	if (staged > 0 &&
+	    emit_control(SD_VFS_OP_DIO_SUBMIT_DONE, id, 0, emitted) < 0)
+		return 0;
+
+	// Reads change state as well, and their completion removes them.
+	value = bpf_map_lookup_elem(&dio_inflight, &iocb);
+	if (!value ||
+	    __sync_val_compare_and_swap(value, submitting,
+					id << DIO_STATE_BITS | DIO_STAGED) !=
+		    submitting) {
+		emit_control(SD_VFS_OP_DIO_DROP, id, 0, 0);
+		return 0;
+	}
+	if (staged < 0)
+		emit_control(SD_VFS_OP_DIO_ABORT, id, -1, 0);
 	return 0;
 }
 
@@ -2429,29 +3208,41 @@ abort:
  * Completion side. aio_prep_rw() installs aio_complete_rw as ki_complete for
  * native-AIO reads and writes. fentry registered both because it could not
  * safely inspect user memory, so use the kernel-owned IOCB_WRITE flag to discard
- * reads. A buffered write may complete synchronously before io_submit_one exits,
- * while an O_DIRECT write normally completes later from softirq. In either case the
- * cookie comes from aio_kiocb.ki_res.obj and userspace pairs the events.
+ * reads. The service cannot see the completion before this function has run.
  */
 SEC("fentry/aio_complete_rw")
 int BPF_PROG(handle_aio_complete_rw, struct kiocb *kiocb, long res)
 {
-	unsigned long long cookie;
+	unsigned long long *value;
+	unsigned long long iocb;
+	unsigned long long old;
+	unsigned long long end;
 
 	if (!kiocb)
 		return 0;
-	cookie = BPF_CORE_READ((struct aio_kiocb *)kiocb, ki_res.obj);
-	if (!bpf_map_lookup_elem(&dio_inflight, &cookie))
+	iocb = BPF_CORE_READ((struct aio_kiocb *)kiocb, ki_res.obj);
+	value = bpf_map_lookup_elem(&dio_inflight, &iocb);
+	if (!value)
 		return 0;
-	if (!(BPF_CORE_READ(kiocb, ki_flags) & IOCB_WRITE)) {
-		bpf_map_delete_elem(&dio_inflight, &cookie);
+	old = *value;
+	if ((old & DIO_COMPLETED_EARLY) == DIO_SUBMITTING)
+		old = __sync_val_compare_and_swap(value, old,
+						  old | DIO_COMPLETED_EARLY);
+	bpf_map_delete_elem(&dio_inflight, &iocb);
+	if (!(BPF_CORE_READ(kiocb, ki_flags) & IOCB_WRITE))
+		return 0;
+
+	if ((old & DIO_COMPLETED_EARLY) == DIO_STAGED) {
+		dio_emit_complete(kiocb, old >> DIO_STATE_BITS, res);
 		return 0;
 	}
-	bpf_map_delete_elem(&dio_inflight, &cookie);
-
-	if (write_target_unlinked(BPF_CORE_READ(kiocb, ki_filp)))
+	if (res <= 0)
 		return 0;
-
-	dio_emit_complete(kiocb, cookie, res);
+	end = BPF_CORE_READ(kiocb, ki_pos);
+	if (end < (unsigned long long)res) {
+		count_error(SD_VFS_ERROR_INTERNAL, 1);
+		return 0;
+	}
+	emit_readback(BPF_CORE_READ(kiocb, ki_filp), end - res, res);
 	return 0;
 }

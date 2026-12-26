@@ -113,21 +113,33 @@ $(VFS_OUTPUT)/statediff_vfs.skel.h: $(VFS_OUTPUT)/statediff_vfs.bpf.o | $(VFS_OU
 	$(call msg,GEN-SKEL,$@)
 	$(Q)$(BPFTOOL) gen skeleton $< > $@
 
-$(VFS_OUTPUT)/statediff_vfs.o: statediff_vfs.c include/statediff_vfs.h $(VFS_OUTPUT)/statediff_vfs.skel.h | $(VFS_OUTPUT)
+$(VFS_OUTPUT)/statediff_vfs.o: statediff_vfs.c include/statediff_vfs.h include/known_bytes.h $(VFS_OUTPUT)/statediff_vfs.skel.h | $(VFS_OUTPUT)
 	$(call msg,CC,$@)
 	$(Q)$(CC) $(CFLAGS) $(INCLUDES) -c $< -o $@
+
+$(VFS_OUTPUT)/known_bytes.o: known_bytes.c include/known_bytes.h include/statediff_vfs.h | $(VFS_OUTPUT)
+	$(call msg,CC,$@)
+	$(Q)$(CC) $(CFLAGS) -O2 $(INCLUDES) -c $< -o $@
 
 $(VFS_OUTPUT)/statediff_apply_vfs.o: statediff_apply_vfs.c include/statediff_vfs.h | $(VFS_OUTPUT)
 	$(call msg,CC,$@)
 	$(Q)$(CC) $(CFLAGS) $(INCLUDES) -c $< -o $@
 
-statediff_vfs: $(VFS_OUTPUT)/statediff_vfs.o $(LIBBPF_OBJ) | $(VFS_OUTPUT)
+statediff_vfs: $(VFS_OUTPUT)/statediff_vfs.o $(VFS_OUTPUT)/known_bytes.o $(LIBBPF_OBJ) | $(VFS_OUTPUT)
 	$(call msg,BINARY,$@)
-	$(Q)$(CC) $(CFLAGS) $^ $(ALL_LDFLAGS) -lelf -lz -o $@
+	$(Q)$(CC) $(CFLAGS) $^ $(ALL_LDFLAGS) -lelf -lz -lzstd -o $@
 
 statediff_apply_vfs: $(VFS_OUTPUT)/statediff_apply_vfs.o | $(VFS_OUTPUT)
 	$(call msg,BINARY,$@)
-	$(Q)$(CC) $(CFLAGS) $^ $(ALL_LDFLAGS) -o $@
+	$(Q)$(CC) $(CFLAGS) $^ $(ALL_LDFLAGS) -lzstd -o $@
+
+# Needs neither root nor BTF, unlike the tests in xdn-fs/test.
+.PHONY: test
+test: known_bytes.c known_bytes_test.c include/known_bytes.h include/statediff_vfs.h | $(VFS_OUTPUT)
+	$(call msg,TEST,known_bytes)
+	$(Q)$(CC) $(CFLAGS) -O1 -fsanitize=address,undefined -Iinclude \
+		known_bytes.c known_bytes_test.c -o $(VFS_OUTPUT)/known_bytes_test
+	$(Q)$(VFS_OUTPUT)/known_bytes_test
 
 .DELETE_ON_ERROR:
 .SECONDARY:
