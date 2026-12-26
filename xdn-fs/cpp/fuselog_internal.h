@@ -305,15 +305,12 @@ inline void compute_diff_tail(
     size_t rd_size, size_t write_size, uint64_t offset) {
   if (rd_size >= write_size) return;
 
-  // Possibly fold the tail into the prior chunk if it abuts. NOTE: the
-  // check compares last.offset+size against rd_size (read-local), not
-  // offset+rd_size (absolute), so when offset > 0 the fold doesn't
-  // fire. This is a missed-merge optimization quirk, not a correctness
-  // issue. See test_fuselog.cpp `TailFoldOnlyAtZeroOffset`.
+  // Fold the tail into the prior chunk if that chunk reaches the end of the old
+  // bytes. Chunk offsets are absolute, but rd_size is relative to `offset`.
   size_t tail_start = rd_size;
   if (!chunks.empty()) {
     statediff_write_unit& last = chunks.back();
-    if (last.offset + last.size == rd_size) {
+    if (last.offset + last.size == offset + rd_size) {
       tail_start = last.offset;
       // Grow last to absorb the tail. Place merged content in the arena.
       size_t new_size = last.size + (write_size - rd_size);
@@ -423,7 +420,7 @@ inline std::vector<statediff_write_unit> compute_diff_pushback(
     uint64_t cur_off = offset + i;
     if (!chunks.empty()) {
       statediff_write_unit& last = chunks.back();
-      if (last.offset + last.size == rd_size) {
+      if (last.offset + last.size == offset + rd_size) {
         cur_off = last.offset;
         tmp.assign(last.data(), last.data() + last.size);
         chunks.pop_back();

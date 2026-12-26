@@ -111,12 +111,7 @@ TEST(ComputeDiff, WriteExtendsBeyondOldFile) {
   EXPECT_EQ(chunks[0][2], 'f');
 }
 
-TEST(ComputeDiff, TailFoldOnlyAtZeroOffset) {
-  // The tail-fold check compares last.offset+size against rd_size (read-
-  // local) instead of offset+rd_size (absolute). With offset=0 the fold
-  // fires; with offset>0 it doesn't, producing two chunks instead of one
-  // merged chunk. This is a missed-merge quirk only — all bytes are still
-  // captured. Pinning current behavior; can be a follow-up cleanup.
+TEST(ComputeDiff, TailFoldsIntoChunkAtOldEnd) {
   std::vector<unsigned char> a = {'a','b','c'};
   std::vector<unsigned char> b = {'a','X','Y','Z','W'};
 
@@ -130,13 +125,28 @@ TEST(ComputeDiff, TailFoldOnlyAtZeroOffset) {
   EXPECT_EQ(z[0][3], 'W');
 
   auto nz = compute_diff(a.data(), b.data(), 3, 5, 100, 0);
-  ASSERT_EQ(nz.size(), 2u);
+  ASSERT_EQ(nz.size(), 1u);
   EXPECT_EQ(nz[0].offset, 101u);
-  EXPECT_EQ(nz[0].size, 2u);
-  EXPECT_EQ(nz[1].offset, 103u);
-  ASSERT_EQ(nz[1].size, 2u);
-  EXPECT_EQ(nz[1][0], 'Z');
-  EXPECT_EQ(nz[1][1], 'W');
+  ASSERT_EQ(nz[0].size, 4u);
+  EXPECT_EQ(nz[0][0], 'X');
+  EXPECT_EQ(nz[0][3], 'W');
+}
+
+TEST(ComputeDiff, TailStaysAtOldEndWithNonzeroOffset) {
+  // The first chunk ends at absolute offset 3, which equals the number of old
+  // bytes, but the old bytes end at absolute offset 4.
+  std::vector<unsigned char> a = {'a','b','c'};
+  std::vector<unsigned char> b = {'X','Y','c','Z','W'};
+  for (uint32_t min_width : {0u, 1u}) {
+    auto chunks = compute_diff(a.data(), b.data(), 3, 5, 1, min_width);
+    ASSERT_EQ(chunks.size(), 2u);
+    EXPECT_EQ(chunks[0].offset, 1u);
+    EXPECT_EQ(chunks[0].size, 2u);
+    EXPECT_EQ(chunks[1].offset, 4u);
+    ASSERT_EQ(chunks[1].size, 2u);
+    EXPECT_EQ(chunks[1][0], 'Z');
+    EXPECT_EQ(chunks[1][1], 'W');
+  }
 }
 
 TEST(ComputeDiff, OffsetAppearsInAbsoluteCoordinates) {
