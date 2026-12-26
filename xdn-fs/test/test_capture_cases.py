@@ -85,6 +85,18 @@ def case_trunc_open_same_batch():
     expect(A / "f", b"short")
 
 
+# ---- a write that overlaps the end of the file ----
+
+def case_extending_write_over_old_end():
+    put(A / "f", b"-aaa")
+    replicate()
+    fd = os.open(A / "f", os.O_WRONLY)
+    # The last old byte does not change.
+    os.pwrite(fd, b"bbaCCCC", 1)
+    os.close(fd)
+    expect(A / "f", b"-bbaCCCC")
+
+
 # ---- unlink, then recreate ----
 
 def case_recreate_existing_file():
