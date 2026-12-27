@@ -31,7 +31,7 @@ concurrency:
   group: fuselog-${{ github.ref }}
   cancel-in-progress: true
 
-# Runners are pinned to ubuntu-24.04, the same image as eBPF-tests.yml, so that
+# Runners are pinned to ubuntu-24.04, the same image as bpflog-tests.yml, so that
 # a change of ubuntu-latest cannot break these tests unnoticed.
 jobs:
   # ----------------------------------------------------------------------
