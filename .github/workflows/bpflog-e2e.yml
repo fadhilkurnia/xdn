@@ -24,7 +24,7 @@ jobs:
           sudo apt-get install -y clang llvm libelf-dev zlib1g-dev libzstd-dev pkg-config
           make -C experiments/bpflog all
           sudo docker pull -q ${{ matrix.db.image }}
-          sudo cat /sys/kernel/debug/sched/preempt
+          sudo cat /sys/kernel/debug/sched/preempt || true
       - run: |
           for seed in 1 42 999 7; do
             kill=""; [ $seed = 7 ] && kill="--killmid 3"
