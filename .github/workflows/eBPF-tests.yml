@@ -148,7 +148,7 @@ jobs:
       - name: 🧪 Run fuzz_differential.py with a cache of four pages
         run: |
           sudo CAPTURE_BACKEND=ebpf \
-            EBPF_FLAGS="--compress --coalesce-cache 16384" \
+            EBPF_FLAGS="--compress --diff-cache 16384" \
             ./xdn-fs/test/fuzz_differential.py --seed 1 --num-ops 1000
 
   concurrent-disjoint:

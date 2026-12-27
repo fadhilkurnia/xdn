@@ -72,14 +72,14 @@ The eBPF recorder only sees the kernel functions it hooks, so
 `test_ebpf_cases.py` has a case for each way to change a file: `chmod`, `chown`,
 links, `O_TMPFILE`, io_uring, `splice`, `copy_file_range`, reflinks, AIO, and so
 on. A change that cannot be replayed has to fail the capture.
-`test_ebpf_optimizations.py` checks that pruning, coalescing, and compression
+`test_ebpf_optimizations.py` checks that pruning, diffing, and compression
 make the batches smaller and leave the backup the same.
 
 ```bash
 sudo CAPTURE_BACKEND=ebpf ./xdn-fs/test/test_ebpf_cases.py
 sudo CAPTURE_BACKEND=ebpf ./xdn-fs/test/test_ebpf_optimizations.py
 # Extra flags for statediff_vfs, in any harness:
-sudo CAPTURE_BACKEND=ebpf EBPF_FLAGS="--compress --coalesce-cache 16384" \
+sudo CAPTURE_BACKEND=ebpf EBPF_FLAGS="--compress --diff-cache 16384" \
   ./xdn-fs/test/fuzz_differential.py
 ```
 

@@ -68,7 +68,7 @@ static int compress_batches = 0;
 #define ZSTD_LEVEL 1
 
 // Memory for the content that lets a WRITE hold only the bytes that differ.
-static unsigned long coalesce_cache = 64UL << 20;
+static unsigned long diff_cache = 64UL << 20;
 
 // Ring buffer bytes. A small ring makes it easy to test what happens when full.
 static unsigned long ring_size = STATEDIFF_VFS_RING_SIZE;
@@ -1899,7 +1899,7 @@ static void usage(const char *prog)
 		"                     wrong order.\n"
 		"  --no-prune         Keep the changes to files that are deleted later in\n"
 		"                     the same batch.\n"
-		"  --coalesce-cache BYTES\n"
+		"  --diff-cache BYTES\n"
 		"                     Memory for the content of recent writes, so that a\n"
 		"                     write only sends the bytes that differ. Default\n"
 		"                     64 MiB. 0 sends every write in full.\n"
@@ -2471,7 +2471,7 @@ static int add_split_write(void *ctx, size_t start, size_t len)
  * Records before `optimized` went through this in an earlier capture that could
  * not be sent, and the cache already counts them.
  */
-static int coalesce_batch(struct runtime_state *rt)
+static int diff_batch(struct runtime_state *rt)
 {
 	struct event_batch *b = &rt->batch;
 	struct event_batch out = { .next_seq = b->next_seq };
@@ -2539,7 +2539,7 @@ static int optimize_batch(struct runtime_state *rt)
 		return 0;
 	if (prune && !rt->batch.optimized && prune_batch(&rt->batch) < 0)
 		return -1;
-	if (rt->known && coalesce_batch(rt) < 0)
+	if (rt->known && diff_batch(rt) < 0)
 		return -1;
 	rt->batch.optimized = rt->batch.count;
 	return 0;
@@ -2708,12 +2708,12 @@ int main(int argc, char **argv)
 			prune = 0;
 		} else if (strcmp(argv[i], "--compress") == 0) {
 			compress_batches = 1;
-		} else if (strcmp(argv[i], "--coalesce-cache") == 0 &&
+		} else if (strcmp(argv[i], "--diff-cache") == 0 &&
 			   i + 1 < argc) {
 			char *end;
 
 			errno = 0;
-			coalesce_cache = strtoul(argv[i + 1], &end, 0);
+			diff_cache = strtoul(argv[i + 1], &end, 0);
 			if (errno || end == argv[i + 1] || *end) {
 				fprintf(stderr, "Invalid cache size %s\n",
 					argv[i + 1]);
@@ -2747,8 +2747,8 @@ int main(int argc, char **argv)
 
 	rt.batch.next_seq = 1;
 	// Anything less than a page could not hold a single one.
-	if (coalesce_cache >= 4096) {
-		rt.known = known_bytes_new(coalesce_cache);
+	if (diff_cache >= 4096) {
+		rt.known = known_bytes_new(diff_cache);
 		if (!rt.known) {
 			fprintf(stderr, "Failed to allocate the content cache\n");
 			return 1;

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks that the eBPF recorder's optimizations take effect and are safe.
 
-Coalescing, pruning, and compression must make batches smaller without changing
+Diffing, pruning, and compression must make batches smaller without changing
 what a backup ends up with. Every case therefore looks at the records of a batch
 and also compares the trees. Run it as root:
   CAPTURE_BACKEND=ebpf ./xdn-fs/test/test_ebpf_optimizations.py
@@ -155,7 +155,7 @@ def case_prune_sqlite_journals():
     copy.close()
 
 
-# ---- coalescing ----
+# ---- diffing ----
 
 BLOCK = os.urandom(PAGE)
 
@@ -173,7 +173,7 @@ def flipped(data, *positions):
     return bytes(changed)
 
 
-def case_coalesce_small_changes():
+def case_diff_small_changes():
     pwrite("f", BLOCK * 3)
     assert written(records(), "f") == 3 * PAGE
     pwrite("f", flipped(BLOCK * 3, 10, 5000, 12287))
@@ -184,14 +184,14 @@ def case_coalesce_small_changes():
     assert records() == []
 
 
-def case_coalesce_within_one_batch():
+def case_diff_within_one_batch():
     pwrite("f", BLOCK)
     pwrite("f", flipped(BLOCK, 7))
     pwrite("f", BLOCK)
     assert written(records(), "f") <= PAGE + 16
 
 
-def case_coalesce_after_the_content_is_gone():
+def case_diff_after_the_content_is_gone():
     """The same bytes again, but the backup no longer has them."""
     pwrite("f", BLOCK)
     records()
@@ -218,7 +218,7 @@ def case_coalesce_after_the_content_is_gone():
     expect(C / "f", BLOCK)
 
 
-def case_coalesce_mapped_page():
+def case_diff_mapped_page():
     pwrite("f", BLOCK)
     with open(A / "f", "r+b") as f:
         m = mmap.mmap(f.fileno(), PAGE)
@@ -229,7 +229,7 @@ def case_coalesce_mapped_page():
         m.close()
 
 
-def case_coalesce_restarts_after_clear():
+def case_diff_restarts_after_clear():
     pwrite("f", BLOCK)
     records()
     pwrite("f", flipped(BLOCK, 5))
