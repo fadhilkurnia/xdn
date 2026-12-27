@@ -241,8 +241,14 @@ public class BpflogStateDiffRecorder extends AbstractStateDiffRecorder {
       Files.deleteIfExists(Path.of(socketFile));
       ProcessBuilder processBuilder =
           new ProcessBuilder(
+              BPFLOG_BIN_PATH,
               // Without this flag, stores through a shared writable mmap are not captured.
-              BPFLOG_BIN_PATH, "--mmap-snapshot", "--socket", socketFile, targetDirPath);
+              "--mmap-snapshot",
+              // State diffs often hold whole database pages, which compress well.
+              "--compress",
+              "--socket",
+              socketFile,
+              targetDirPath);
       // Discard stdout so an unread child pipe cannot fill. Inherit stderr for diagnostics.
       processBuilder.redirectOutput(ProcessBuilder.Redirect.DISCARD);
       processBuilder.redirectError(ProcessBuilder.Redirect.INHERIT);
