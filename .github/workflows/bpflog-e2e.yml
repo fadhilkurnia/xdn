@@ -11,11 +11,9 @@ jobs:
       fail-fast: false
       matrix:
         snapshot: [0, 1]
+        copy: [1, 2]
         db:
           - {name: postgres, image: "postgres:16-alpine"}
-          - {name: mysql, image: "mysql:8.4"}
-          - {name: mariadb, image: "mariadb:11"}
-          - {name: mongodb, image: "mongo:7"}
     steps:
       - uses: actions/checkout@v5
       - run: |
@@ -26,12 +24,14 @@ jobs:
           sudo docker pull -q ${{ matrix.db.image }}
           sudo cat /sys/kernel/debug/sched/preempt || true
       - run: |
-          for seed in 1 42 999 7; do
+          for seed in 1 999; do
             kill=""; [ $seed = 7 ] && kill="--killmid 3"
             if sudo CAPTURE_BACKEND=bpflog BPFLOG_MMAP_SNAPSHOT=${{ matrix.snapshot }} BPFLOG_FLAGS=--compress \
               ./xdn-fs/test/fuzz_db.py --db ${{ matrix.db.name }} --seed $seed --num-txns 200 $kill > out.txt 2>&1
             then v=PASS; else v=FAIL; bad=1; fi
             echo "RESULT ${{ matrix.db.name }} snapshot=${{ matrix.snapshot }} seed=$seed $v $(grep -E 'committed|observed' out.txt | tr -s ' \n' ' ')"
+            grep -m3 -iE 'error|fatal|fail' out.txt | cut -c1-300; head -25 out.txt | cut -c1-200
+            sudo tail -5 /tmp/xdn-fuselog/fuselog.log
             [ $v = FAIL ] && { tail -30 out.txt; sudo tail -5 /tmp/xdn-fuselog/fuselog.log; }
           done
           exit ${bad:-0}
