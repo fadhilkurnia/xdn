@@ -3,6 +3,7 @@ package edu.umass.cs.xdn.recorder;
 import edu.umass.cs.reconfiguration.ReconfigurationConfig;
 import edu.umass.cs.utils.Config;
 import edu.umass.cs.xdn.utils.Shell;
+import java.io.EOFException;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -33,48 +34,48 @@ import java.util.logging.Logger;
 import java.util.stream.Collectors;
 
 /**
- * State-diff recorder backed by {@code statediff_vfs}. This implementation intentionally mirrors
- * {@link FuselogStateDiffRecorder}. The native capturer does not daemonize. It remains a child of
- * XDN, and XDN retains its {@link Process} together with its command socket. This allows XDN to
- * detect startup failures. The native parent check also prevents orphaned BPF attachments if the
- * JVM exits. eBPF-specific behavior includes the explicit incomplete-capture marker and draining
+ * State-diff recorder backed by {@code bpflog}. This implementation intentionally mirrors {@link
+ * FuselogStateDiffRecorder}. The native capturer does not daemonize. It remains a child of XDN, and
+ * XDN retains its {@link Process} together with its command socket. This allows XDN to detect
+ * startup failures. The native parent check also prevents orphaned BPF attachments if the JVM
+ * exits. bpflog-specific behavior includes the explicit incomplete-capture marker and draining
  * replay writes after {@link #applyStateDiff(String, int, byte[])}.
  */
-public class EbpfStateDiffRecorder extends AbstractStateDiffRecorder {
+public class BpflogStateDiffRecorder extends AbstractStateDiffRecorder {
 
   // These binaries are a producer/consumer pair.
   // Their encoded state diffs are not interchangeable with fuselog-apply.
-  private static final String EBPF_BIN_PATH = "/usr/local/bin/statediff_vfs";
-  private static final String EBPF_APPLY_BIN_PATH = "/usr/local/bin/statediff_apply_vfs";
+  private static final String BPFLOG_BIN_PATH = "/usr/local/bin/bpflog";
+  private static final String BPFLOG_APPLY_BIN_PATH = "/usr/local/bin/bpflog-apply";
 
-  private static final String defaultWorkingBasePath = "/tmp/xdn/state/ebpf/";
+  private static final String defaultWorkingBasePath = "/tmp/xdn/state/bpflog/";
 
-  // the default working base directory is /tmp/xdn/state/ebpf/
+  // the default working base directory is /tmp/xdn/state/bpflog/
   private static final String workingBasePath =
-      Config.getGlobalString(ReconfigurationConfig.RC.XDN_EBPF_BASE_DIR);
+      Config.getGlobalString(ReconfigurationConfig.RC.XDN_BPFLOG_BASE_DIR);
 
   private final String baseMountDirPath;
   private final String baseSocketDirPath;
   private final String baseDiffDirPath;
 
   // Few important state and working directories are defined as below.
-  //  In the primary replica, there is the directory observed by the eBPF capturer.
+  //  In the primary replica, there is the directory observed by bpflog.
   //  Because there can be multiple placement epochs for the same service, we put the epoch number
   //  in the path to differentiate them:
-  //    /tmp/xdn/state/ebpf/<node-id>/
-  //    /tmp/xdn/state/ebpf/<node-id>/mnt/
-  //    /tmp/xdn/state/ebpf/<node-id>/mnt/<service-name>/e<epoch>/
+  //    /tmp/xdn/state/bpflog/<node-id>/
+  //    /tmp/xdn/state/bpflog/<node-id>/mnt/
+  //    /tmp/xdn/state/bpflog/<node-id>/mnt/<service-name>/e<epoch>/
   //
   //  Still in the primary replica, for each service and epoch, there is a socket file for the
   //  capturer to receive commands (e.g., capture stateDiff):
-  //    /tmp/xdn/state/ebpf/<node-id>/sock/
-  //    /tmp/xdn/state/ebpf/<node-id>/sock/<service-name>::e<epoch>.sock
+  //    /tmp/xdn/state/bpflog/<node-id>/sock/
+  //    /tmp/xdn/state/bpflog/<node-id>/sock/<service-name>::e<epoch>.sock
   //
   //  In the backup replicas, there is a diff directory to store the latest stateDiff file received
   //  from the primary replica, which will be applied to the target directory by the
-  //  statediff_apply_vfs program:
-  //    /tmp/xdn/state/ebpf/<node-id>/diff/
-  //    /tmp/xdn/state/ebpf/<node-id>/diff/<service-name>::e<epoch>.diff
+  //  bpflog-apply program:
+  //    /tmp/xdn/state/bpflog/<node-id>/diff/
+  //    /tmp/xdn/state/bpflog/<node-id>/diff/<service-name>::e<epoch>.diff
   //
   //  TODO: introduce blob directory to decouple statediff transfer and order agreement.
   //  Using blob directory, the primary replica can write the captured stateDiff into a blob file
@@ -83,49 +84,49 @@ public class EbpfStateDiffRecorder extends AbstractStateDiffRecorder {
   //  the target directory. This can avoid the extra overhead of transferring large stateDiff via
   //  the coordination layer (e.g., paxos) can make the stateDiff transfer more robust by leveraging
   //  existing blob transfer protocols (i.e., rsync). The blob directory is defined as below:
-  //   /tmp/xdn/state/ebpf/<node-id>/blobs/<service-name>::e<epoch>::<digest>.blob
+  //   /tmp/xdn/state/bpflog/<node-id>/blobs/<service-name>::e<epoch>::<digest>.blob
 
   // The process and command socket share one lifecycle.
   private record Capturer(Process process, SocketChannel socket) {}
 
-  // mapping service name and epoch into its eBPF capturer (mirrors Fuselog's serviceFsSocket)
+  // mapping service name and epoch into its bpflog process (mirrors Fuselog's serviceFsSocket)
   private final Map<String, Map<Integer, Capturer>> serviceFsCapturer;
 
-  private final Logger logger = Logger.getLogger(EbpfStateDiffRecorder.class.getSimpleName());
+  private final Logger logger = Logger.getLogger(BpflogStateDiffRecorder.class.getSimpleName());
 
-  public EbpfStateDiffRecorder(String nodeID) {
+  public BpflogStateDiffRecorder(String nodeID) {
     super(nodeID, workingBasePath + nodeID + "/");
     logger.log(
         Level.INFO,
         String.format(
-            "%s:%s - initializing eBPF stateDiff recorder (bin=%s, apply=%s)",
+            "%s:%s - initializing bpflog stateDiff recorder (bin=%s, apply=%s)",
             nodeID,
-            EbpfStateDiffRecorder.class.getSimpleName(),
-            EBPF_BIN_PATH,
-            EBPF_APPLY_BIN_PATH));
+            BpflogStateDiffRecorder.class.getSimpleName(),
+            BPFLOG_BIN_PATH,
+            BPFLOG_APPLY_BIN_PATH));
 
     // Ensure that the recorder and apply binaries exist.
-    File ebpf = new File(EBPF_BIN_PATH);
-    if (!ebpf.exists()) {
-      String errMessage = "recorder binary does not exist at " + EBPF_BIN_PATH;
+    File bpflog = new File(BPFLOG_BIN_PATH);
+    if (!bpflog.exists()) {
+      String errMessage = "recorder binary does not exist at " + BPFLOG_BIN_PATH;
       logger.log(
           Level.SEVERE,
           String.format(
-              "%s:%s - %s", nodeID, EbpfStateDiffRecorder.class.getSimpleName(), errMessage));
+              "%s:%s - %s", nodeID, BpflogStateDiffRecorder.class.getSimpleName(), errMessage));
       throw new RuntimeException(errMessage);
     }
-    File ebpfApplicator = new File(EBPF_APPLY_BIN_PATH);
-    if (!ebpfApplicator.exists()) {
-      String errMessage = "apply binary does not exist at " + EBPF_APPLY_BIN_PATH;
+    File bpflogApplicator = new File(BPFLOG_APPLY_BIN_PATH);
+    if (!bpflogApplicator.exists()) {
+      String errMessage = "apply binary does not exist at " + BPFLOG_APPLY_BIN_PATH;
       logger.log(
           Level.SEVERE,
           String.format(
-              "%s:%s - %s", nodeID, EbpfStateDiffRecorder.class.getSimpleName(), errMessage));
+              "%s:%s - %s", nodeID, BpflogStateDiffRecorder.class.getSimpleName(), errMessage));
       throw new RuntimeException(errMessage);
     }
 
     // Create working state dir, if not yet exist.
-    // e.g., /tmp/xdn/state/ebpf/node1/mnt/
+    // e.g., /tmp/xdn/state/bpflog/node1/mnt/
     this.baseMountDirPath = this.baseDirectoryPath + "mnt/";
     try {
       Files.createDirectories(Paths.get(this.baseMountDirPath));
@@ -135,7 +136,7 @@ public class EbpfStateDiffRecorder extends AbstractStateDiffRecorder {
     }
 
     // Create socket dir, if not yet exist.
-    // e.g., /tmp/xdn/state/ebpf/node1/sock/
+    // e.g., /tmp/xdn/state/bpflog/node1/sock/
     this.baseSocketDirPath = workingBasePath + nodeID + "/sock/";
     try {
       Files.createDirectories(Paths.get(this.baseSocketDirPath));
@@ -145,7 +146,7 @@ public class EbpfStateDiffRecorder extends AbstractStateDiffRecorder {
     }
 
     // Create diff dir, if not yet exist.
-    // e.g., /tmp/xdn/state/ebpf/node1/diff/
+    // e.g., /tmp/xdn/state/bpflog/node1/diff/
     this.baseDiffDirPath = workingBasePath + nodeID + "/diff/";
     try {
       Files.createDirectories(Paths.get(this.baseDiffDirPath));
@@ -197,13 +198,13 @@ public class EbpfStateDiffRecorder extends AbstractStateDiffRecorder {
           String.format(
               "%s:%s - snapshotted existing state for %s:%d before relaunch (promotion); rsync=%d",
               this.nodeID,
-              EbpfStateDiffRecorder.class.getSimpleName(),
+              BpflogStateDiffRecorder.class.getSimpleName(),
               serviceName,
               placementEpoch,
               snapCode));
     }
 
-    // eBPF has no mount to unmount; stop the capturer before replacing its target directory.
+    // bpflog has no mount to unmount; stop the capturer before replacing its target directory.
     Capturer previous = getCapturer(serviceName, placementEpoch);
     if (previous != null) {
       stopCapturer(previous);
@@ -211,7 +212,7 @@ public class EbpfStateDiffRecorder extends AbstractStateDiffRecorder {
     }
 
     // Create target state dir, if not yet exist.
-    // e.g., /tmp/xdn/state/ebpf/node1/mnt/service1/
+    // e.g., /tmp/xdn/state/bpflog/node1/mnt/service1/
     Shell.runCommand("rm -rf " + targetDir);
     int code = Shell.runCommand("mkdir -p " + targetDir);
     if (code != 0) {
@@ -221,7 +222,8 @@ public class EbpfStateDiffRecorder extends AbstractStateDiffRecorder {
       logger.log(
           Level.SEVERE,
           String.format(
-              "%s:%s - %s", this.nodeID, EbpfStateDiffRecorder.class.getSimpleName(), errMessage));
+              "%s:%s - %s",
+              this.nodeID, BpflogStateDiffRecorder.class.getSimpleName(), errMessage));
       throw new RuntimeException(errMessage);
     }
 
@@ -231,25 +233,28 @@ public class EbpfStateDiffRecorder extends AbstractStateDiffRecorder {
     // remove the trailing '/' at the end of targetDir
     String targetDirPath = targetDir.substring(0, targetDir.length() - 1);
 
-    // Shell.runCommand() waits for the command to exit. Because statediff_vfs runs for the
+    // Shell.runCommand() waits for the command to exit. Because bpflog runs for the
     // recorder's lifetime, start it directly and retain its Process for startup health checks and
     // shutdown.
     Process process;
     try {
       Files.deleteIfExists(Path.of(socketFile));
       ProcessBuilder processBuilder =
-          new ProcessBuilder(EBPF_BIN_PATH, "--socket", socketFile, targetDirPath);
+          new ProcessBuilder(
+              // Without this flag, stores through a shared writable mmap are not captured.
+              BPFLOG_BIN_PATH, "--mmap-snapshot", "--socket", socketFile, targetDirPath);
       // Discard stdout so an unread child pipe cannot fill. Inherit stderr for diagnostics.
       processBuilder.redirectOutput(ProcessBuilder.Redirect.DISCARD);
       processBuilder.redirectError(ProcessBuilder.Redirect.INHERIT);
       process = processBuilder.start();
     } catch (IOException e) {
       String errMessage =
-          String.format("failed to start the eBPF capturer at %s: %s", targetDir, e.getMessage());
+          String.format("failed to start bpflog at %s: %s", targetDir, e.getMessage());
       logger.log(
           Level.SEVERE,
           String.format(
-              "%s:%s - %s", this.nodeID, EbpfStateDiffRecorder.class.getSimpleName(), errMessage));
+              "%s:%s - %s",
+              this.nodeID, BpflogStateDiffRecorder.class.getSimpleName(), errMessage));
       throw new RuntimeException(errMessage, e);
     }
 
@@ -264,10 +269,10 @@ public class EbpfStateDiffRecorder extends AbstractStateDiffRecorder {
       if (!process.isAlive()) {
         throw new RuntimeException(
             String.format(
-                "%s:%s - the eBPF capturer exited with code %d before opening %s; XDN must run as"
+                "%s:%s - bpflog exited with code %d before opening %s; XDN must run as"
                     + " root to load BPF programs",
                 this.nodeID,
-                EbpfStateDiffRecorder.class.getSimpleName(),
+                BpflogStateDiffRecorder.class.getSimpleName(),
                 process.exitValue(),
                 socketFile),
             lastError);
@@ -298,7 +303,7 @@ public class EbpfStateDiffRecorder extends AbstractStateDiffRecorder {
       throw new RuntimeException(
           String.format(
               "%s:%s - failed to connect to the capturer socket at %s after %d attempts",
-              this.nodeID, EbpfStateDiffRecorder.class.getSimpleName(), socketFile, maxAttempts),
+              this.nodeID, BpflogStateDiffRecorder.class.getSimpleName(), socketFile, maxAttempts),
           lastError);
     }
 
@@ -322,7 +327,7 @@ public class EbpfStateDiffRecorder extends AbstractStateDiffRecorder {
               "%s:%s - restored snapshotted state into capture dir for %s:%d (promotion);"
                   + " rsync=%d",
               this.nodeID,
-              EbpfStateDiffRecorder.class.getSimpleName(),
+              BpflogStateDiffRecorder.class.getSimpleName(),
               serviceName,
               placementEpoch,
               restoreCode));
@@ -357,7 +362,7 @@ public class EbpfStateDiffRecorder extends AbstractStateDiffRecorder {
           String.format(
               "%s:%s - cleared init stateDiff for service=%s epoch=%d",
               this.nodeID,
-              EbpfStateDiffRecorder.class.getSimpleName(),
+              BpflogStateDiffRecorder.class.getSimpleName(),
               serviceName,
               placementEpoch));
     }
@@ -372,141 +377,51 @@ public class EbpfStateDiffRecorder extends AbstractStateDiffRecorder {
   // incomplete. Java reads UINT64_MAX as signed -1L.
   private static final long STATEDIFF_CAPTURE_FAILED = -1L;
 
-  private static String toHexString(byte[] bytes) {
-    StringBuilder sb = new StringBuilder();
-    for (byte b : bytes) {
-      sb.append(String.format("%02X ", b));
-    }
-    return sb.toString().trim();
-  }
-
   /**
-   * Sends 'g' to the capturer and reads and discards the response, effectively clearing the
-   * accumulated statediff log. Used during init to discard writes from service start-up.
+   * Discards what the capturer has accumulated, such as the writes of a service that is starting
+   * up. The 'c' command also makes the capturer forget which bytes the backups already have.
+   * Reading a batch with 'g' and ignoring it would not, and later batches only hold what changed
+   * since the last one.
    *
-   * <p>The capturer's socket protocol has no separate clear command; 'g' gets-and-clears atomically
-   * (see capture_and_send in statediff_vfs.c). Sending any unknown command makes it log "Unknown
-   * capture command" and drop the client, which is why this reuses 'g' exactly as Fuselog does.
+   * @throws RuntimeException if the capturer does not confirm. Its log would then still hold the
+   *     changes, or it is no longer capturing.
    */
   private void drainStateDiff(SocketChannel socketChannel, String serviceName, int placementEpoch) {
+    long size;
     try {
-      socketChannel.write(ByteBuffer.wrap("g".getBytes()));
+      size = sendCommand(socketChannel, 'c');
     } catch (IOException e) {
-      logger.log(
-          Level.WARNING,
-          String.format(
-              "%s:%s - failed to send drain command for service=%s epoch=%d: %s",
-              this.nodeID,
-              EbpfStateDiffRecorder.class.getSimpleName(),
-              serviceName,
-              placementEpoch,
-              e.getMessage()));
-      return;
+      throw captureFailure("failed to clear the state diff", serviceName, placementEpoch, e);
     }
+    if (size != 0) {
+      throw captureFailure(
+          "the capturer reported an incomplete capture", serviceName, placementEpoch, null);
+    }
+  }
 
-    // Read 8-byte little-endian size header.
-    ByteBuffer sizeBuffer = ByteBuffer.allocate(8);
-    sizeBuffer.order(ByteOrder.LITTLE_ENDIAN);
-    try {
-      int numRead = 0;
-      while (numRead < 8) {
-        int n = socketChannel.read(sizeBuffer);
-        if (n < 0) {
-          logger.log(
-              Level.WARNING,
-              String.format(
-                  "%s:%s - socket closed reading drain size header for service=%s epoch=%d",
-                  this.nodeID,
-                  EbpfStateDiffRecorder.class.getSimpleName(),
-                  serviceName,
-                  placementEpoch));
-          return;
-        }
-        numRead += n;
+  /** Sends a one-byte command and returns the length that the capturer answers with. */
+  private static long sendCommand(SocketChannel socketChannel, char command) throws IOException {
+    socketChannel.write(ByteBuffer.wrap(new byte[] {(byte) command}));
+    ByteBuffer sizeBuffer = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
+    while (sizeBuffer.hasRemaining()) {
+      if (socketChannel.read(sizeBuffer) < 0) {
+        throw new EOFException("the capturer closed its socket");
       }
-    } catch (IOException e) {
-      logger.log(
-          Level.WARNING,
-          String.format(
-              "%s:%s - failed to read drain size header for service=%s epoch=%d: %s",
-              this.nodeID,
-              EbpfStateDiffRecorder.class.getSimpleName(),
-              serviceName,
-              placementEpoch,
-              e.getMessage()));
-      return;
     }
+    return sizeBuffer.getLong(0);
+  }
 
-    long size = sizeBuffer.getLong(0);
-    if (size == STATEDIFF_CAPTURE_FAILED) {
-      throw new RuntimeException(
-          String.format(
-              "the eBPF capturer reported an incomplete capture while draining service=%s epoch=%d",
-              serviceName, placementEpoch));
-    }
+  /** Logs a failed capture and returns the exception to throw. */
+  private RuntimeException captureFailure(
+      String problem, String serviceName, int placementEpoch, Exception cause) {
+    String message =
+        String.format("%s for service=%s epoch=%d", problem, serviceName, placementEpoch);
     logger.log(
-        Level.INFO,
+        Level.SEVERE,
         String.format(
-            "%s:%s - draining %d bytes of init statediff for service=%s epoch=%d",
-            this.nodeID,
-            EbpfStateDiffRecorder.class.getSimpleName(),
-            size,
-            serviceName,
-            placementEpoch));
-    if (size <= 0) {
-      return;
-    }
-    // Allow up to 1 GB — MySQL init can produce hundreds of MB.
-    if (size > 1024L * 1024 * 1024) {
-      logger.log(
-          Level.SEVERE,
-          String.format(
-              "%s:%s - implausibly large drain size=%d for service=%s epoch=%d, aborting drain",
-              this.nodeID,
-              EbpfStateDiffRecorder.class.getSimpleName(),
-              size,
-              serviceName,
-              placementEpoch));
-      return;
-    }
-
-    // Read and discard payload in 64 KB chunks.
-    ByteBuffer chunk = ByteBuffer.allocate(65536);
-    long remaining = size;
-    try {
-      while (remaining > 0) {
-        chunk.clear();
-        if (remaining < chunk.capacity()) {
-          chunk.limit((int) remaining);
-        }
-        int n = socketChannel.read(chunk);
-        if (n < 0) {
-          logger.log(
-              Level.WARNING,
-              String.format(
-                  "%s:%s - socket closed while draining statediff for service=%s epoch=%d"
-                      + " (%d/%d bytes drained)",
-                  this.nodeID,
-                  EbpfStateDiffRecorder.class.getSimpleName(),
-                  serviceName,
-                  placementEpoch,
-                  size - remaining,
-                  size));
-          return;
-        }
-        remaining -= n;
-      }
-    } catch (IOException e) {
-      logger.log(
-          Level.WARNING,
-          String.format(
-              "%s:%s - error draining statediff for service=%s epoch=%d: %s",
-              this.nodeID,
-              EbpfStateDiffRecorder.class.getSimpleName(),
-              serviceName,
-              placementEpoch,
-              e.getMessage()));
-    }
+            "%s:%s - %s", this.nodeID, BpflogStateDiffRecorder.class.getSimpleName(), message),
+        cause);
+    return new RuntimeException(message, cause);
   }
 
   /**
@@ -542,7 +457,7 @@ public class EbpfStateDiffRecorder extends AbstractStateDiffRecorder {
           String.format(
               "%s:%s - cannot reconnect for service=%s epoch=%d: the capturer process is gone",
               this.nodeID,
-              EbpfStateDiffRecorder.class.getSimpleName(),
+              BpflogStateDiffRecorder.class.getSimpleName(),
               serviceName,
               placementEpoch));
       return null;
@@ -570,7 +485,7 @@ public class EbpfStateDiffRecorder extends AbstractStateDiffRecorder {
               String.format(
                   "%s:%s - reconnected to capturer socket for service=%s epoch=%d (attempt %d)",
                   this.nodeID,
-                  EbpfStateDiffRecorder.class.getSimpleName(),
+                  BpflogStateDiffRecorder.class.getSimpleName(),
                   serviceName,
                   placementEpoch,
                   attempt));
@@ -583,7 +498,7 @@ public class EbpfStateDiffRecorder extends AbstractStateDiffRecorder {
             String.format(
                 "%s:%s - reconnect attempt %d failed for service=%s epoch=%d: %s",
                 this.nodeID,
-                EbpfStateDiffRecorder.class.getSimpleName(),
+                BpflogStateDiffRecorder.class.getSimpleName(),
                 attempt,
                 serviceName,
                 placementEpoch,
@@ -601,219 +516,97 @@ public class EbpfStateDiffRecorder extends AbstractStateDiffRecorder {
         String.format(
             "%s:%s - failed to reconnect to capturer socket for service=%s epoch=%d after 10"
                 + " attempts",
-            this.nodeID, EbpfStateDiffRecorder.class.getSimpleName(), serviceName, placementEpoch));
+            this.nodeID,
+            BpflogStateDiffRecorder.class.getSimpleName(),
+            serviceName,
+            placementEpoch));
     return null;
   }
 
+  /**
+   * Returns the changes since the last capture, which is an empty array if there are none.
+   *
+   * @throws RuntimeException if the changes could not be captured. A null result would be
+   *     replicated as an empty state diff, and the clients would get replies for requests whose
+   *     effects no backup has.
+   */
   @Override
   public byte[] captureStateDiff(String serviceName, int placementEpoch) {
     assert serviceName != null : "serviceName should not be null";
     assert placementEpoch >= 0 : "placementEpoch should be non-negative";
 
-    Map<Integer, Capturer> epochToCapturerMap = serviceFsCapturer.get(serviceName);
-    if (epochToCapturerMap == null) {
-      logger.log(
-          Level.WARNING,
-          String.format(
-              "%s:%s - no capturer map for service=%s, returning null",
-              this.nodeID, EbpfStateDiffRecorder.class.getSimpleName(), serviceName));
-      return null;
-    }
-    Capturer capturer = epochToCapturerMap.get(placementEpoch);
+    Capturer capturer = getCapturer(serviceName, placementEpoch);
     if (capturer == null) {
-      logger.log(
-          Level.WARNING,
-          String.format(
-              "%s:%s - no capturer for service=%s epoch=%d, returning null",
-              this.nodeID,
-              EbpfStateDiffRecorder.class.getSimpleName(),
-              serviceName,
-              placementEpoch));
-      return null;
+      throw captureFailure("no capturer is running", serviceName, placementEpoch, null);
     }
-    SocketChannel socketChannel = capturer.socket();
 
     long startTime = System.nanoTime();
-
-    // Send get command (g) to the capturer
+    byte[] stateDiff;
     try {
-      logger.log(
-          Level.FINEST,
-          String.format(
-              "%s:%s - sending capturer command",
-              this.nodeID, EbpfStateDiffRecorder.class.getSimpleName()));
-      socketChannel.write(ByteBuffer.wrap("g".getBytes()));
-    } catch (IOException e) {
-      throw new RuntimeException(e);
-    }
-
-    // Wait for response indicating the stateDiff size.
-    ByteBuffer sizeBuffer = ByteBuffer.allocate(8);
-    sizeBuffer.order(ByteOrder.LITTLE_ENDIAN);
-    sizeBuffer.clear();
-    logger.log(
-        Level.FINEST,
-        String.format(
-            "%s:%s - reading capturer response",
-            this.nodeID, EbpfStateDiffRecorder.class.getSimpleName()));
-    int numRead = 0;
-    try {
-      int n;
-      while (numRead < 8) {
-        n = socketChannel.read(sizeBuffer);
-        if (n < 0) {
-          logger.log(
-              Level.SEVERE,
-              String.format(
-                  "%s:%s - capturer socket closed while reading size header after %d bytes;"
-                      + " reconnecting",
-                  this.nodeID, EbpfStateDiffRecorder.class.getSimpleName(), numRead));
-          reconnectSocket(serviceName, placementEpoch);
-          return null;
-        }
-        numRead += n;
+      long size = sendCommand(capturer.socket(), 'g');
+      if (size == STATEDIFF_CAPTURE_FAILED) {
+        throw captureFailure(
+            "the capturer reported an incomplete capture", serviceName, placementEpoch, null);
       }
+      if (size < 0 || size > MAX_STATEDIFF_BYTES) {
+        throw new IOException("the capturer announced a state diff of " + size + " bytes");
+      }
+      stateDiff = readStateDiff(capturer.socket(), (int) size);
     } catch (IOException e) {
-      throw new RuntimeException(e);
-    }
-    long stateDiffSize = sizeBuffer.getLong(0);
-    logger.log(
-        Level.FINE,
-        String.format(
-            "%s:%s - receiving stateDiff with size=%d bytes",
-            this.nodeID, EbpfStateDiffRecorder.class.getSimpleName(), stateDiffSize));
-
-    // Never treat an incomplete capture as empty. Fail closed to prevent backup divergence.
-    if (stateDiffSize == STATEDIFF_CAPTURE_FAILED) {
-      String errMessage =
-          String.format(
-              "the eBPF capturer reported an incomplete capture for service=%s epoch=%d;"
-                  + " failing closed rather than replicating a partial state diff",
-              serviceName, placementEpoch);
-      logger.log(
-          Level.SEVERE,
-          String.format(
-              "%s:%s - %s", this.nodeID, EbpfStateDiffRecorder.class.getSimpleName(), errMessage));
-      throw new RuntimeException(errMessage);
-    }
-
-    // Sanity-check the size. If it is negative or implausibly large, the socket is
-    // desynchronized (leftover payload bytes from a previous incomplete read are being
-    // misinterpreted as a size header).  Close and reconnect to restore the protocol.
-    if (stateDiffSize < 0 || stateDiffSize > MAX_STATEDIFF_BYTES) {
-      logger.log(
-          Level.SEVERE,
-          String.format(
-              "%s:%s - garbage stateDiffSize=%d (raw LE bytes=[%s]); reconnecting socket",
-              this.nodeID,
-              EbpfStateDiffRecorder.class.getSimpleName(),
-              stateDiffSize,
-              toHexString(sizeBuffer.array())));
+      // The capturer keeps a batch that it could not send in full, so after reconnecting the next
+      // capture returns these changes as well.
       reconnectSocket(serviceName, placementEpoch);
-      return null;
+      throw captureFailure("failed to capture the state diff", serviceName, placementEpoch, e);
     }
 
-    // Read all the stateDiff based on the obtained size.
-    // For small diffs (common case), use fast blocking reads on the Unix domain socket
-    // to avoid the overhead of Selector.open() + configureBlocking per call.
-    // For large diffs (>1MB), use a Selector-based read with timeout to detect capturer stalls.
-    final long LARGE_DIFF_THRESHOLD = 1024 * 1024; // 1 MB
-    final long PAYLOAD_READ_TIMEOUT_MS = 5000;
-    ByteBuffer stateDiffBuffer = ByteBuffer.allocate((int) stateDiffSize);
-    numRead = 0;
-    if (stateDiffSize <= LARGE_DIFF_THRESHOLD) {
-      // Fast path: blocking reads — no Selector overhead.
-      try {
-        while (numRead < stateDiffSize) {
-          int n = socketChannel.read(stateDiffBuffer);
-          if (n < 0) {
-            logger.log(
-                Level.SEVERE,
-                String.format(
-                    "%s:%s - socket closed after reading %d/%d bytes",
-                    this.nodeID,
-                    EbpfStateDiffRecorder.class.getSimpleName(),
-                    numRead,
-                    stateDiffSize));
-            return null;
-          }
-          numRead += n;
-        }
-      } catch (IOException e) {
-        throw new RuntimeException(e);
-      }
-    } else {
-      // Large diff path: Selector with timeout to detect capturer stalls.
-      try {
-        socketChannel.configureBlocking(false);
-        try (Selector selector = Selector.open()) {
-          SelectionKey key = socketChannel.register(selector, SelectionKey.OP_READ);
-          while (numRead < stateDiffSize) {
-            int ready = selector.select(PAYLOAD_READ_TIMEOUT_MS);
-            if (ready == 0) {
-              logger.log(
-                  Level.SEVERE,
-                  String.format(
-                      "%s:%s - timeout after %dms reading payload; received %d/%d bytes."
-                          + " Reconnecting socket to restore protocol sync"
-                          + " (the capturer may be stuck in send_batch).",
-                      this.nodeID,
-                      EbpfStateDiffRecorder.class.getSimpleName(),
-                      PAYLOAD_READ_TIMEOUT_MS,
-                      numRead,
-                      stateDiffSize));
-              key.cancel();
-              reconnectSocket(serviceName, placementEpoch);
-              return null;
-            }
-            selector.selectedKeys().clear();
-            int n = socketChannel.read(stateDiffBuffer);
-            if (n < 0) {
-              logger.log(
-                  Level.SEVERE,
-                  String.format(
-                      "%s:%s - socket closed after reading %d/%d bytes",
-                      this.nodeID,
-                      EbpfStateDiffRecorder.class.getSimpleName(),
-                      numRead,
-                      stateDiffSize));
-              key.cancel();
-              return null;
-            }
-            numRead += n;
-          }
-          key.cancel();
-        }
-      } catch (IOException e) {
-        throw new RuntimeException(e);
-      } finally {
-        try {
-          socketChannel.configureBlocking(true);
-        } catch (IOException e) {
-          logger.log(
-              Level.WARNING,
-              String.format(
-                  "%s:%s - failed to restore blocking mode: %s",
-                  this.nodeID, EbpfStateDiffRecorder.class.getSimpleName(), e.getMessage()));
-        }
-      }
-    }
-
-    byte[] stateDiff = stateDiffBuffer.array();
-
-    long endTime = System.nanoTime();
-    long elapsedTime = endTime - startTime;
-    double elapsedTimeMs = (double) elapsedTime / 1_000_000.0;
     logger.log(
         Level.INFO,
         String.format(
             "%s:%s - capturing stateDiff within %f ms, size=%d bytes",
             this.nodeID,
-            EbpfStateDiffRecorder.class.getSimpleName(),
-            elapsedTimeMs,
+            BpflogStateDiffRecorder.class.getSimpleName(),
+            (System.nanoTime() - startTime) / 1_000_000.0,
             stateDiff.length));
-
     return stateDiff;
+  }
+
+  /**
+   * Reads a state diff of a known size. Small ones, the common case, use plain blocking reads to
+   * avoid the overhead of a Selector. Large ones time out if the capturer stalls.
+   */
+  private static byte[] readStateDiff(SocketChannel socketChannel, int size) throws IOException {
+    final int largeDiffThreshold = 1024 * 1024;
+    final long readTimeoutMs = 5000;
+    ByteBuffer stateDiff = ByteBuffer.allocate(size);
+
+    if (size <= largeDiffThreshold) {
+      while (stateDiff.hasRemaining()) {
+        if (socketChannel.read(stateDiff) < 0) {
+          throw new EOFException("the capturer closed its socket within a state diff");
+        }
+      }
+      return stateDiff.array();
+    }
+
+    socketChannel.configureBlocking(false);
+    try (Selector selector = Selector.open()) {
+      SelectionKey key = socketChannel.register(selector, SelectionKey.OP_READ);
+      while (stateDiff.hasRemaining()) {
+        if (selector.select(readTimeoutMs) == 0) {
+          throw new IOException(
+              String.format(
+                  "timeout after %d ms with %d of %d bytes received",
+                  readTimeoutMs, stateDiff.position(), size));
+        }
+        selector.selectedKeys().clear();
+        if (socketChannel.read(stateDiff) < 0) {
+          throw new EOFException("the capturer closed its socket within a state diff");
+        }
+      }
+      key.cancel();
+    }
+    socketChannel.configureBlocking(true);
+    return stateDiff.array();
   }
 
   @Override
@@ -827,7 +620,7 @@ public class EbpfStateDiffRecorder extends AbstractStateDiffRecorder {
         String.format(
             "%s:%s - applying stateDiff name=%s epoch=%d size=%d bytes",
             this.nodeID,
-            EbpfStateDiffRecorder.class.getSimpleName(),
+            BpflogStateDiffRecorder.class.getSimpleName(),
             serviceName,
             placementEpoch,
             encodedState.length));
@@ -846,9 +639,9 @@ public class EbpfStateDiffRecorder extends AbstractStateDiffRecorder {
       throw new RuntimeException(e);
     }
 
-    // statediff_apply_vfs consumes the capturer's native format and takes positional
+    // bpflog-apply consumes the capturer's native format and takes positional
     // <diff-file> <target-directory> arguments.
-    int exitCode = Shell.runCommand(List.of(EBPF_APPLY_BIN_PATH, diffFile, targetDir), true);
+    int exitCode = Shell.runCommand(List.of(BPFLOG_APPLY_BIN_PATH, diffFile, targetDir), true);
     if (exitCode != 0) {
       String errMessage =
           String.format(
@@ -857,7 +650,8 @@ public class EbpfStateDiffRecorder extends AbstractStateDiffRecorder {
       logger.log(
           Level.SEVERE,
           String.format(
-              "%s:%s - %s", this.nodeID, EbpfStateDiffRecorder.class.getSimpleName(), errMessage));
+              "%s:%s - %s",
+              this.nodeID, BpflogStateDiffRecorder.class.getSimpleName(), errMessage));
       throw new RuntimeException(errMessage);
     }
 
@@ -865,7 +659,19 @@ public class EbpfStateDiffRecorder extends AbstractStateDiffRecorder {
     // promotion does not publish already-applied changes as a new diff.
     Capturer capturer = getCapturer(serviceName, placementEpoch);
     if (capturer != null) {
-      drainStateDiff(capturer.socket(), serviceName, placementEpoch);
+      try {
+        drainStateDiff(capturer.socket(), serviceName, placementEpoch);
+      } catch (RuntimeException e) {
+        // The state diff itself is applied, and a promotion starts a new capturer.
+        logger.log(
+            Level.WARNING,
+            String.format(
+                "%s:%s - the capturer of a backup no longer works for service=%s epoch=%d",
+                this.nodeID,
+                BpflogStateDiffRecorder.class.getSimpleName(),
+                serviceName,
+                placementEpoch));
+      }
     }
 
     return true;
@@ -878,7 +684,7 @@ public class EbpfStateDiffRecorder extends AbstractStateDiffRecorder {
 
     String targetDir = this.getTargetDirectory(serviceName, placementEpoch);
 
-    // eBPF has no mount to unmount; stop the foreground capturer instead.
+    // bpflog has no mount to unmount; stop the foreground capturer instead.
     Map<Integer, Capturer> epochToCapturerMap = serviceFsCapturer.get(serviceName);
     if (epochToCapturerMap != null) {
       Capturer removed = epochToCapturerMap.remove(placementEpoch);
@@ -893,7 +699,7 @@ public class EbpfStateDiffRecorder extends AbstractStateDiffRecorder {
           Level.WARNING,
           String.format(
               "%s:%s - failed to remove target directory %s with exit code %d",
-              this.nodeID, EbpfStateDiffRecorder.class.getSimpleName(), targetDir, rmRetCode));
+              this.nodeID, BpflogStateDiffRecorder.class.getSimpleName(), targetDir, rmRetCode));
       return false;
     }
 
@@ -961,21 +767,21 @@ public class EbpfStateDiffRecorder extends AbstractStateDiffRecorder {
             "%s:%s - initializing container sync for service %s epoch %d with backup nodes %s (ip:"
                 + " %s)",
             myNodeId,
-            EbpfStateDiffRecorder.class.getSimpleName(),
+            BpflogStateDiffRecorder.class.getSimpleName(),
             serviceName,
             placementEpoch,
             backupNodes,
             ipAddresses));
 
     // Prepare the backup replicas' target directory on each backup node, which is where we will
-    // sync the data from current replica and also where statediff_apply_vfs will apply the
+    // sync the data from current replica and also where bpflog-apply will apply the
     // stateDiff. e.g., backup-node1 => <base>/backup-node1/mnt/<serviceName>/e<epoch>/
     String currentReplica = this.baseDirectoryPath;
     Map<String, String> backupIdToTargetPaths = new HashMap<>();
     backupNodes.forEach(
         node ->
             backupIdToTargetPaths.put(
-                node, String.format("%s%s/", EbpfStateDiffRecorder.workingBasePath, node)));
+                node, String.format("%s%s/", BpflogStateDiffRecorder.workingBasePath, node)));
 
     String mntDir = String.format("mnt/%s/", serviceName);
     String username = Shell.runCommandWithOutput("whoami").stdout.trim();
@@ -1032,25 +838,19 @@ public class EbpfStateDiffRecorder extends AbstractStateDiffRecorder {
 
     Capturer capturer = getCapturer(serviceName, placementEpoch);
     if (capturer == null) {
-      logger.log(
-          Level.SEVERE,
-          String.format(
-              "%s:%s - no capturer for service=%s epoch=%d in initContainerSync",
-              this.nodeID,
-              EbpfStateDiffRecorder.class.getSimpleName(),
-              serviceName,
-              placementEpoch));
-      return;
+      throw captureFailure("no capturer is running", serviceName, placementEpoch, null);
     }
 
     // RSYNC already transfers the bootstrap state. Discard changes buffered during that
-    // synchronization so they are not sent again as the first incremental diff. The 'g' command
-    // gets and clears atomically. There is no separate clear command.
+    // synchronization so they are not sent again as the first incremental diff.
     logger.log(
         Level.INFO,
         String.format(
             "%s:%s - clearing stateDiff log after rsync for service=%s epoch=%d",
-            this.nodeID, EbpfStateDiffRecorder.class.getSimpleName(), serviceName, placementEpoch));
+            this.nodeID,
+            BpflogStateDiffRecorder.class.getSimpleName(),
+            serviceName,
+            placementEpoch));
     drainStateDiff(capturer.socket(), serviceName, placementEpoch);
   }
 

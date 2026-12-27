@@ -601,12 +601,12 @@ public class ReconfigurationConfig {
         XDN_FUSELOG_BASE_DIR("/tmp/xdn/state/fuselog/"),
 
         /**
-         * The working directory for the eBPF state-diff recorder, used to bind
+         * The working directory for bpflog, used to bind
          * the state directory of the replicated stateful services. Mirrors
          * XDN_FUSELOG_BASE_DIR.
          * TODO: this should be specific to XDN, and not Gigapaxos config.
          */
-        XDN_EBPF_BASE_DIR("/tmp/xdn/state/ebpf/"),
+        XDN_BPFLOG_BASE_DIR("/tmp/xdn/state/bpflog/"),
 
         /**
          * Anti-entropy round period (ms) for the eventual-consistency

@@ -181,8 +181,8 @@ public class XdnGigapaxosApp
       recorderType = RecorderType.ZIP;
     } else if (stateDiffRecorderTypeString.equalsIgnoreCase(RecorderType.FUSERUST.toString())) {
       recorderType = RecorderType.FUSERUST;
-    } else if (stateDiffRecorderTypeString.equalsIgnoreCase(RecorderType.EBPF.toString())) {
-      recorderType = RecorderType.EBPF;
+    } else if (stateDiffRecorderTypeString.equalsIgnoreCase(RecorderType.BPFLOG.toString())) {
+      recorderType = RecorderType.BPFLOG;
     } else {
       String errMsg = "[ERROR] Unknown StateDiff recorder type of " + stateDiffRecorderTypeString;
       logger.log(Level.SEVERE, errMsg);
@@ -216,8 +216,8 @@ public class XdnGigapaxosApp
       case FUSERUST:
         this.stateDiffRecorder = new FuseRustStateDiffRecorder(myNodeId);
         break;
-      case EBPF:
-        this.stateDiffRecorder = new EbpfStateDiffRecorder(myNodeId);
+      case BPFLOG:
+        this.stateDiffRecorder = new BpflogStateDiffRecorder(myNodeId);
         break;
       default:
         String errMessage = "unknown stateDiff recorder " + recorderType;

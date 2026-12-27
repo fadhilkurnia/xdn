@@ -5,6 +5,6 @@ public enum RecorderType {
   FUSELOG,
   FUSENODE,
   FUSERUST,
-  EBPF,
+  BPFLOG,
   RSYNC
 }
