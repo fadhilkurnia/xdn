@@ -237,15 +237,16 @@ public class FuselogStateDiffRecorder extends AbstractStateDiffRecorder {
     env.put("FUSELOG_DAEMON_LOGS", "1");
     env.put("FUSELOG_COMPRESSION", "true");
     env.put("RUST_LOG", "info");
-    // Coalescing reads old data before each write (open+pread+compute_diff per write,
+    // Diffing reads old data before each write (open+pread+compute_diff per write,
     // on the container's exec path). Default OFF: recording the full write buffer per
     // write is still correct (apply reproduces the exact bytes) and avoids that cost.
-    // Re-enable with -DFUSELOG_DISABLE_COALESCING=false.
-    if (!Boolean.parseBoolean(System.getProperty("FUSELOG_DISABLE_COALESCING", "true"))) {
-      env.put("WRITE_COALESCING", "true");
-    } else {
-      env.put("WRITE_COALESCING", "false");
-    }
+    // Re-enable with -DFUSELOG_DISABLE_DIFFING=false. FUSELOG_DISABLE_COALESCING is its older name.
+    boolean isDiffingDisabled =
+        Boolean.parseBoolean(
+            System.getProperty(
+                "FUSELOG_DISABLE_DIFFING",
+                System.getProperty("FUSELOG_DISABLE_COALESCING", "true")));
+    env.put("WRITE_DIFFING", Boolean.toString(!isDiffingDisabled));
     // FUSE writeback_cache lets the kernel buffer/defer container writes, cutting the
     // synchronous exec-stage latency on the PB write path. Default OFF: only correct for
     // statediff capture because fuselog attributes the resulting pid==0 writeback writes

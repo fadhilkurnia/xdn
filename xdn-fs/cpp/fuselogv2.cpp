@@ -118,7 +118,7 @@ static bool getenv_bool(const char* name, bool default_val) {
 
 // important variables for storing statediff (configurable via env vars)
 static bool is_sd_capture  = true;   // set from FUSELOG_CAPTURE
-static bool is_sd_coalesce = true;   // set from WRITE_COALESCING
+static bool is_sd_diff     = true;   // set from WRITE_DIFFING, or the older WRITE_COALESCING
 static bool is_sd_prune    = true;   // set from FUSELOG_PRUNE
 static bool is_sd_compress = false;  // set from FUSELOG_COMPRESSION
 // When true, fuselog_init advertises FUSE_CAP_WRITEBACK_CACHE (if the kernel
@@ -198,7 +198,7 @@ static atomic<statediff_action*> statediff_head{nullptr};
 static atomic<uint64_t> total_cd_bytes{0};   // total bytes scanned
 static atomic<uint64_t> total_cd_ns{0};      // total ns spent in compute_diff
 static atomic<uint64_t> total_cd_calls{0};   // number of compute_diff calls
-					     // statediff_write_unit and COALESCE_ACTION_OVERHEAD live in fuselog_internal.h
+					     // statediff_write_unit and ACTION_OVERHEAD live in fuselog_internal.h
 const uint32_t min_width_coelasce = 0;      // 0, 32, or other size
 #define SD_TYPE_WRITE    0
 #define SD_TYPE_UNLINK   1
@@ -332,7 +332,8 @@ int main(int argc, char *argv[]) {
 	fuselog_socket_file = env_p;
     }
     is_sd_capture  = getenv_bool("FUSELOG_CAPTURE", true);
-    is_sd_coalesce = getenv_bool("WRITE_COALESCING", true);
+    is_sd_diff     = getenv_bool("WRITE_DIFFING",
+				 getenv_bool("WRITE_COALESCING", true));
     is_sd_prune    = getenv_bool("FUSELOG_PRUNE", true);
     is_sd_compress = getenv_bool("FUSELOG_COMPRESSION", false);
     is_writeback_cache = getenv_bool("FUSELOG_WRITEBACK_CACHE", false);
@@ -348,7 +349,7 @@ int main(int argc, char *argv[]) {
     logging(LOG_INFO, " Welcome to the FuselogFS for XDN\n");
     logging(LOG_INFO, " - fuselog socket file : %s\n", fuselog_socket_file);
     logging(LOG_INFO, " - sd_capture          : %s\n", is_sd_capture  ? "true" : "false");
-    logging(LOG_INFO, " - sd_coalesce         : %s\n", is_sd_coalesce ? "true" : "false");
+    logging(LOG_INFO, " - sd_diff             : %s\n", is_sd_diff     ? "true" : "false");
     logging(LOG_INFO, " - sd_prune            : %s\n", is_sd_prune    ? "true" : "false");
     logging(LOG_INFO, " - sd_compress         : %s\n", is_sd_compress ? "true" : "false");
     logging(LOG_INFO, " - writeback_cache     : %s\n", is_writeback_cache ? "true" : "false");
@@ -1874,8 +1875,8 @@ static int fuselog_write(const char *orig_path, const char *buf, size_t size,
      * and the to-be-written data.
      */
     int64_t num_diff = -1;            // the number of actual differences
-    vector<struct statediff_write_unit> coalesced_write;
-    if (is_sd_capture && is_sd_coalesce && is_app_write) {
+    vector<struct statediff_write_unit> changed_chunks;
+    if (is_sd_capture && is_sd_diff && is_app_write) {
 	int      fd_ro;
 	char     sd_buffer_rd[size];
 	ssize_t  rd_size;
@@ -1910,7 +1911,7 @@ static int fuselog_write(const char *orig_path, const char *buf, size_t size,
 
 	chrono::steady_clock::time_point cd_t0;
 	if (log_level <= LOG_DEBUG) cd_t0 = chrono::steady_clock::now();
-	coalesced_write = compute_diff(
+	changed_chunks = compute_diff(
 		(const unsigned char*) sd_buffer_rd,
 		(const unsigned char*) buf,
 		(size_t) rd_size, size, (uint64_t) offset, min_width_coelasce);
@@ -1925,12 +1926,12 @@ static int fuselog_write(const char *orig_path, const char *buf, size_t size,
 	}
 
 	/* Calculate the number of different bytes */
-	if (coalesced_write.size() > 0) num_diff = 0;
-	for (const auto& cur_diff : coalesced_write) {
+	if (changed_chunks.size() > 0) num_diff = 0;
+	for (const auto& cur_diff : changed_chunks) {
 	    num_diff += cur_diff.size;
 	}
 
-    } // end of coalescing write statediff
+    } // end of diffing the write
 
     /* do the actual write */
     // The underlying fd does not carry O_DIRECT: fuselog_open strips it
@@ -1951,7 +1952,7 @@ static int fuselog_write(const char *orig_path, const char *buf, size_t size,
     }
 
     // Real effect landed on disk now. Timestamp before any capture
-    // bookkeeping (fid lookup, coalescing, push) so this reflects the true
+    // bookkeeping (fid lookup, diffing, push) so this reflects the true
     // write-completion instant, not the recording instant.
     trace_write_done(path, (uint64_t) offset, (uint64_t) size);
 
@@ -1979,23 +1980,23 @@ static int fuselog_write(const char *orig_path, const char *buf, size_t size,
 		filename_to_fid[path_str] = cur_fid;
 	    }
 
-	    if (is_sd_coalesce && coalesced_write.size() > 0) {
-		// Phase 1: Merge adjacent chunks whose gap < COALESCE_ACTION_OVERHEAD.
+	    if (is_sd_diff && changed_chunks.size() > 0) {
+		// Phase 1: Merge adjacent chunks whose gap < ACTION_OVERHEAD.
 		vector<statediff_write_unit> merged = merge_adjacent_chunks(
-			std::move(coalesced_write),
+			std::move(changed_chunks),
 			(const unsigned char*) buf, (uint64_t) offset,
-			COALESCE_ACTION_OVERHEAD);
+			ACTION_OVERHEAD);
 
-		// Phase 2: Compare coalesced cost vs raw cost. Use whichever is smaller.
-		// Coalesced cost: N * 25 + D (N actions, D total diff bytes)
+		// Phase 2: Compare diff cost vs raw cost. Use whichever is smaller.
+		// Diff cost: N * 25 + D (N actions, D total diff bytes)
 		// Raw cost:       1 * 25 + size (one action, full write buffer)
-		uint64_t coalesced_data = 0;
-		for (auto& m : merged) coalesced_data += m.size;
-		uint64_t coalesced_cost = merged.size() * COALESCE_ACTION_OVERHEAD + coalesced_data;
-		uint64_t raw_cost       = COALESCE_ACTION_OVERHEAD + size;
+		uint64_t diff_data = 0;
+		for (auto& m : merged) diff_data += m.size;
+		uint64_t diff_cost = merged.size() * ACTION_OVERHEAD + diff_data;
+		uint64_t raw_cost       = ACTION_OVERHEAD + size;
 
-		if (coalesced_cost < raw_cost) {
-		    // Coalescing wins: push merged chunks
+		if (diff_cost < raw_cost) {
+		    // Diffing wins: push merged chunks
 		    for (auto& m : merged) {
 			auto* sd = new statediff_action{};
 			sd->sd_type = SD_TYPE_WRITE;
@@ -2015,11 +2016,11 @@ static int fuselog_write(const char *orig_path, const char *buf, size_t size,
 		    push_statediff(sd);
 		    trace_push(cur_fid, (uint64_t) offset, (uint64_t) size);
 		}
-	    } else if (is_sd_coalesce) {
-		// Coalescing produced no diff chunks — no data changed, nothing to push.
+	    } else if (is_sd_diff) {
+		// Diffing produced no diff chunks — no data changed, nothing to push.
 	    }
 
-	    if (!is_sd_coalesce) {
+	    if (!is_sd_diff) {
 		auto* sd = new statediff_action{};
 		sd->sd_type = SD_TYPE_WRITE;
 		sd->fid     = cur_fid;
@@ -2039,11 +2040,11 @@ static int fuselog_write(const char *orig_path, const char *buf, size_t size,
 		sd_cap_time.count());
 
 	/* Debugging purposes: Logging the actual state differences */
-	if (coalesced_write.size() > 0) {
+	if (changed_chunks.size() > 0) {
 	    logging(LOG_INFO, "   + written %d diff bytes of %ld\n", num_diff, size);
 
 	    uint64_t print_count = 0;
-	    for (const auto& cur_diff : coalesced_write) {
+	    for (const auto& cur_diff : changed_chunks) {
 		logging(LOG_DEBUG, "     + %5ld..%5ld: \n",
 			cur_diff.offset,
 			cur_diff.offset + cur_diff.size - 1);
@@ -2078,7 +2079,7 @@ static int fuselog_write(const char *orig_path, const char *buf, size_t size,
 		return -1;
 	    }
 	}
-	if (is_sd_coalesce && num_diff == -1) {
+	if (is_sd_diff && num_diff == -1) {
 	    logging(LOG_INFO, "   + all written data is new\n");
 	}
 

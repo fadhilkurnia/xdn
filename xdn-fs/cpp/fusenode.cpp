@@ -66,7 +66,7 @@ using std::string;
 // Env-var namespace policy:
 //   * fusenode-OWN knobs read the FUSENODE_* name FIRST, then fall back to the
 //     legacy FUSELOG_* name so the shared fuzz harness (which hard-codes
-//     FUSELOG_WRITEBACK_CACHE / WRITE_COALESCING / FUSELOG_PRUNE /
+//     FUSELOG_WRITEBACK_CACHE / FUSELOG_PRUNE /
 //     FUSELOG_COMPRESSION in launch_fuselog) keeps driving fusenode unchanged,
 //     while A/B tests can override via the FUSENODE_* name from the outer env.
 //   * FUSELOG_SOCKET_FILE / FUSELOG_CAPTURE stay FUSELOG_-named only: they are
@@ -93,7 +93,6 @@ static bool getenv_bool_ns(const char* fusenode_name, const char* fuselog_name,
 
 static bool  g_capture         = true;   // FUSELOG_CAPTURE (shared contract)
 static bool  g_prune           = true;   // FUSENODE_PRUNE  (harvest pruning+merge)
-static bool  g_coalesce        = false;  // FUSENODE_COALESCE (compute_diff; deferred)
 static bool  g_compress        = true;   // FUSENODE_COMPRESSION (default ON)
 static bool  g_writeback_cache = false;  // FUSENODE_WRITEBACK_CACHE
 static const char* g_socket_file = "/tmp/fuselog.sock";  // FUSELOG_SOCKET_FILE
@@ -1402,7 +1401,6 @@ int main(int argc, char* argv[]) {
 
   g_capture = getenv_bool("FUSELOG_CAPTURE", true);  // shared contract
   g_prune = getenv_bool_ns("FUSENODE_PRUNE", "FUSELOG_PRUNE", true);
-  g_coalesce = getenv_bool_ns("FUSENODE_COALESCE", "WRITE_COALESCING", false);
   g_compress = getenv_bool_ns("FUSENODE_COMPRESSION", "FUSELOG_COMPRESSION", true);
   g_writeback_cache =
       getenv_bool_ns("FUSENODE_WRITEBACK_CACHE", "FUSELOG_WRITEBACK_CACHE", false);

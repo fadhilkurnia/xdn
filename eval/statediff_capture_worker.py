@@ -491,10 +491,10 @@ def run_bookcatalog(args: argparse.Namespace) -> None:
 
 def run_bookcatalog_opt_size(args: argparse.Namespace) -> None:
     configs = [
-        ("none", {"WRITE_COALESCING": "false", "FUSELOG_PRUNE": "false", "FUSELOG_COMPRESSION": "false"}),
-        ("coalescing", {"WRITE_COALESCING": "true", "FUSELOG_PRUNE": "false", "FUSELOG_COMPRESSION": "false"}),
-        ("pruning", {"WRITE_COALESCING": "true", "FUSELOG_PRUNE": "true", "FUSELOG_COMPRESSION": "false"}),
-        ("compression", {"WRITE_COALESCING": "true", "FUSELOG_PRUNE": "true", "FUSELOG_COMPRESSION": "true"}),
+        ("none", {"WRITE_DIFFING": "false", "FUSELOG_PRUNE": "false", "FUSELOG_COMPRESSION": "false"}),
+        ("diffing", {"WRITE_DIFFING": "true", "FUSELOG_PRUNE": "false", "FUSELOG_COMPRESSION": "false"}),
+        ("pruning", {"WRITE_DIFFING": "true", "FUSELOG_PRUNE": "true", "FUSELOG_COMPRESSION": "false"}),
+        ("compression", {"WRITE_DIFFING": "true", "FUSELOG_PRUNE": "true", "FUSELOG_COMPRESSION": "true"}),
     ]
     results = []
     exp_root = WORKDIR / "bookcatalog_opt_size"

@@ -165,25 +165,26 @@ impl InodeManager {
 
 pub struct FuseLogFS {
     inodes: Mutex<InodeManager>,
-    write_coalescing: bool,
+    write_diffing: bool,
 }
 
 impl FuseLogFS {
     pub fn new(_root: PathBuf) -> Self {
 
-        // Write coalesing is disabled by default
-        let coalescing_enabled = std::env::var("WRITE_COALESCING")
+        // Write diffing is disabled by default. WRITE_COALESCING is its older name.
+        let diffing_enabled = std::env::var("WRITE_DIFFING")
+            .or_else(|_| std::env::var("WRITE_COALESCING"))
             .map_or(false, |val| val.to_lowercase() == "true" || val == "1");
 
-        if coalescing_enabled {
-            info!("Write coalescing is enabled.");
+        if diffing_enabled {
+            info!("Write diffing is enabled.");
         } else {
-            info!("Write coalescing is disabled.");
+            info!("Write diffing is disabled.");
         }
 
         Self {
             inodes: Mutex::new(InodeManager::new()),
-            write_coalescing : coalescing_enabled,
+            write_diffing: diffing_enabled,
         }
     }
     
@@ -586,7 +587,7 @@ impl Filesystem for FuseLogFS {
     }
 
     fn write(&mut self, _req: &Request, ino: u64, _fh: u64, offset: i64, data: &[u8], _write_flags: u32, _flags: i32, _lock_owner: Option<u64>, reply: ReplyWrite) {
-        debug!("write(ino={}, offset={}, size={}, coalescing={})", ino, offset, data.len(), self.write_coalescing);
+        debug!("write(ino={}, offset={}, size={}, diffing={})", ino, offset, data.len(), self.write_diffing);
 
         let inodes = self.inodes.lock().unwrap();
         let path = match inodes.get_path(ino) {
@@ -597,7 +598,7 @@ impl Filesystem for FuseLogFS {
             }
         };
 
-        if self.write_coalescing {
+        if self.write_diffing {
             // 1. Read the old data
             let old_data: Vec<u8> = match File::open(&path) {
                 Ok(mut old_file) => {
@@ -645,7 +646,7 @@ impl Filesystem for FuseLogFS {
                                 .max(1); 
 
                             // 3. Comparing old and new data to find and log differences.
-                            let mut coalesced_writes = Vec::new();
+                            let mut changed_chunks = Vec::new();
                             let mut i = 0;
                             while i < data.len() {
                                 let old_byte = old_data.get(i);
@@ -685,7 +686,7 @@ impl Filesystem for FuseLogFS {
                                         }
                                     }
                                     
-                                    coalesced_writes.push((
+                                    changed_chunks.push((
                                         offset as u64 + chunk_start_index as u64,
                                         chunk_data,
                                     ));
@@ -694,13 +695,13 @@ impl Filesystem for FuseLogFS {
                                 }
                             }
 
-                            if !coalesced_writes.is_empty() {
-                                let total_coalesced_bytes = coalesced_writes.iter().map(|(_, d)| d.len()).sum::<usize>();
+                            if !changed_chunks.is_empty() {
+                                let total_changed_bytes = changed_chunks.iter().map(|(_, d)| d.len()).sum::<usize>();
                                 info!(
-                                    "Coalesced write of {} bytes into {} chunk(s) ({} total bytes) for {:?}",
+                                    "Diffed write of {} bytes into {} chunk(s) ({} total bytes) for {:?}",
                                     data.len(),
-                                    coalesced_writes.len(),
-                                    total_coalesced_bytes,
+                                    changed_chunks.len(),
+                                    total_changed_bytes,
                                     &path
                                 );
 
@@ -708,7 +709,7 @@ impl Filesystem for FuseLogFS {
                                 let fid = get_fid(&mut FID_STATE.lock().unwrap(), &relative_path);
                                 {
                                     let mut actions = ACTIONS.lock().unwrap();
-                                    for (chunk_offset, chunk_data) in coalesced_writes {
+                                    for (chunk_offset, chunk_data) in changed_chunks {
                                         actions.push(StateDiffAction::Write {
                                             fid,
                                             offset: chunk_offset,
@@ -728,7 +729,7 @@ impl Filesystem for FuseLogFS {
                 Err(e) => reply.error(e.raw_os_error().unwrap_or(EIO)),
             }
         } else {
-            info!("Write coalescing disabled. Logging full write of {} bytes to {:?}", data.len(), &path);
+            info!("Write diffing disabled. Logging full write of {} bytes to {:?}", data.len(), &path);
 
             match OpenOptions::new().write(true).create(true).open(&path) {
                 Ok(mut file) => {

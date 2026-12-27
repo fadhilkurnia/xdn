@@ -228,7 +228,7 @@ public class FuseRustStateDiffRecorder extends AbstractStateDiffRecorder {
     env.put("FUSELOG_COMPRESSION", "true");
     env.put("FUSELOG_PRUNE", "true");
     env.put("ADAPTIVE_COMPRESSION", "false");
-    env.put("WRITE_COALESCING", "true");
+    env.put("WRITE_DIFFING", "true");
     env.put("RUST_LOG", "info");
 
     int exitCode = Shell.runCommand(cmd, true, env);

@@ -22,7 +22,7 @@ Backends:
 
 Optimization modes:
 - none
-- coalescing
+- diffing
 - pruning
 - compression
 
@@ -38,7 +38,7 @@ Typical usage:
 
     python3 eval/run_microbench_fuse_sdsize_db.py \
         --backends sqlite,mysql,postgres,mongodb \
-        --modes none,coalescing,pruning,compression \
+        --modes none,diffing,pruning,compression \
         --requests 1000 \
         --seed-books 200
 """
@@ -73,7 +73,7 @@ RESULTS_BASE = (ROOT_DIR / "eval" / "results") if (ROOT_DIR / "eval").exists() e
 DEFAULT_REMOTE_HOST = "10.10.1.4"
 DEFAULT_REMOTE_DIR = "~/xdn-microbench-fuse-sdsize-db"
 DEFAULT_BACKENDS = ["sqlite", "mysql", "postgres", "mongodb"]
-DEFAULT_MODES = ["none", "pruning", "coalescing", "compression"]
+DEFAULT_MODES = ["none", "pruning", "diffing", "compression"]
 
 APP_PORT = 18080
 MYSQL_PORT = 3306
@@ -101,22 +101,22 @@ MEASURED_PAYLOAD = {
 
 MODE_ENVS = {
     "none": {
-        "WRITE_COALESCING": "false",
+        "WRITE_DIFFING": "false",
         "FUSELOG_PRUNE": "false",
         "FUSELOG_COMPRESSION": "false",
     },
     "pruning": {
-        "WRITE_COALESCING": "false",
+        "WRITE_DIFFING": "false",
         "FUSELOG_PRUNE": "true",
         "FUSELOG_COMPRESSION": "false",
     },
-    "coalescing": {
-        "WRITE_COALESCING": "true",
+    "diffing": {
+        "WRITE_DIFFING": "true",
         "FUSELOG_PRUNE": "true",
         "FUSELOG_COMPRESSION": "false",
     },
     "compression": {
-        "WRITE_COALESCING": "true",
+        "WRITE_DIFFING": "true",
         "FUSELOG_PRUNE": "true",
         "FUSELOG_COMPRESSION": "true",
     },
