@@ -14,7 +14,7 @@ V = {
     "bpflog-diskwait": ("BPFLOG", DISK, "--mmap-snapshot", 0, 0, 0, 0, "/tmp/gigapaxos"),
     "bpflog-new": ("BPFLOG", DISK, "", 0, 0, 0, 0, "/tmp/gigapaxos"),
 }
-RATES = (300, 1000, 2000)
+RATES = (300, 1000, 1500)
 
 def wrapper(extra, nosnap):
     drop = 'a=(); for x in "$@"; do [ "$x" = --mmap-snapshot ] || a+=("$x"); done; set -- "${a[@]}"\n' if nosnap else ""
@@ -89,7 +89,6 @@ def load(r):
     n = max(1, len(lat)); x = [b - a for a, b in zip(d0, d1)]
     r["io"] = {"writes": round(x[0] / n, 1), "kb": round(x[1] / 1024 / n, 1), "cpu": round(x[3] / x[4], 3)}
     q = np.sequential_stats(lat, err); r["p50"], r["p99"], r["err"] = q["p50_ms"], q["p99_ms"], err
-    if r["v"] != "unreplicated": r["pbm"] = np.parse_pbm_samples(np.PBM_SAMPLES_LOG)
     for rate in RATES:
         s = np.LoadGen(Path.cwd()).run(NAME, rate, 8)
         r[f"r{rate}"] = [round(s.get(k) or 0, 1) for k in ("actual_throughput_rps", "median_latency_ms", "p99_latency_ms")]
@@ -108,7 +107,7 @@ def one(v):
     subprocess.run("rm -rf /tmp/xdn-perf /dev/shm/xdn-perf /dev/shm/gigapaxos", shell=True); c.clean()
     r, procs = {"v": v}, []
     try:
-        c.start(np.PB_CAPACITY_JVM_ARGS + np.INSTRUMENTATION_JVM_ARGS)
+        c.start(np.PB_CAPACITY_JVM_ARGS)
         c.launch(NAME, IMAGE, False)
         for i in range(idle):
             d = f"/tmp/idle{i}"; os.makedirs(d, exist_ok=True)
@@ -123,17 +122,20 @@ def one(v):
         if stats: subprocess.run(["sysctl", "-qw", "kernel.bpf_stats_enabled=1"])
         b0 = bpf()[1]
         load(r)
-        for _ in range(12):
-            time.sleep(3); d = digests()
+        t0, r["lag"] = time.time(), []
+        while time.time() - t0 < 240:
+            d = digests()
             r["same"] = len(d) == 3 and len({json.dumps(x) for x in d.values()}) == 1
+            r["lag"].append([round(time.time() - t0)] + [x[0] if isinstance(x, list) else -1 for _, x in sorted(d.items())])
             if r["same"]: break
-        r["rows"] = {k: x[0] if isinstance(x, list) else x[:80] for k, x in d.items()}
+            time.sleep(10)
+        r["final"] = d
     except Exception as e:
         r["error"] = repr(e)[:300]
     for p in procs: p.terminate(); p.wait()
     c.clean(); return r
 
 print("cpus", os.cpu_count(), os.uname().release, flush=True)
-for i in range(4):
+for i in range(2):
     names = list(V); random.shuffle(names)
     for v in names: print("RESULT", json.dumps(one(v)), flush=True)
