@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Random;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -72,6 +73,17 @@ public class BpflogStateDiffRecorderTest {
     Files.write(primaryDir.resolve("f"), large);
     replicate();
     assertArrayEquals(large, Files.readAllBytes(backupDir.resolve("f")));
+  }
+
+  @Test
+  public void testStateDiffIsCompressed() throws Exception {
+    byte[] page = new byte[64 << 10];
+    Arrays.fill(page, (byte) 'x');
+    Files.write(primaryDir.resolve("f"), page);
+    byte[] diff = primary.captureStateDiff(SERVICE, 0);
+    assertTrue(diff.length > 0 && diff.length < page.length / 10, "size " + diff.length);
+    backup.applyStateDiff(SERVICE, 0, diff);
+    assertArrayEquals(page, Files.readAllBytes(backupDir.resolve("f")));
   }
 
   @Test
