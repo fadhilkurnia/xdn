@@ -16,22 +16,20 @@ Which capturer runs is chosen with CAPTURE_BACKEND (see capture_backend.py):
 
   fuselog (default)  Mounts fuselog over A and replays with fuselog-apply.
                      All three assertions apply.
-  ebpf               Attaches VFS probes and traces A as an ordinary
-                     directory, replaying with statediff_apply_vfs. A == B
-                     holds by construction so that leg is skipped, and
-                     chmod/chown/hardlink/symlink are not generated because
-                     the probe set cannot observe them.
+  bpflog             Attaches VFS probes and traces A as an ordinary
+                     directory, replaying with bpflog-apply. A == B
+                     holds by construction so that leg is skipped.
 
 Requires:
   - Linux, and the selected backend's two binaries:
       fuselog:  ./bin/build_xdn_fuselog.sh cpp, plus fusermount3 in PATH
-      ebpf:     make -C experiments/eBPF all, kernel BTF, and root
+      bpflog:     make -C experiments/bpflog all, kernel BTF, and root
 
 Run:
   ./xdn-fs/test/fuzz_differential.py                # 1000 ops, time-based seed
   ./xdn-fs/test/fuzz_differential.py --num-ops 100  # quick smoke
   ./xdn-fs/test/fuzz_differential.py --seed 12345   # replay a specific seed
-  CAPTURE_BACKEND=ebpf sudo -E ./xdn-fs/test/fuzz_differential.py
+  CAPTURE_BACKEND=bpflog sudo -E ./xdn-fs/test/fuzz_differential.py
 """
 
 import argparse
@@ -56,19 +54,19 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent.parent
 BASE_DIR = Path("/tmp/xdn-fuselog")
 MOUNT_DIR = BASE_DIR / "A"          # live capture target: a fuselog mount,
-                                    # or a plain traced dir under eBPF
+                                    # or a plain traced dir under bpflog
 PLAIN_DIR = BASE_DIR / "B"          # plain dir oracle
 APPLY_DIR = BASE_DIR / "C"          # replay target
 SOCKET_PATH = BASE_DIR / "test.sock"
 STATEDIFF_FILE = BASE_DIR / "statediff.bin"
 
-# The capture mechanism under test. CAPTURE_BACKEND=ebpf swaps start/stop and
-# replay and narrows the generated op set; the default leaves every fuselog
+# The capture mechanism under test. CAPTURE_BACKEND=bpflog swaps start/stop and
+# replay; the default leaves every fuselog
 # code path exactly as it was. capture_backend.py documents what differs.
 BACKEND = capture_backend.get_backend()
 
 # A failed capture is reported in the length field rather than by closing the
-# connection: UINT64_MAX by statediff_vfs, a negative signed length by fuselog.
+# connection: UINT64_MAX by bpflog, a negative signed length by fuselog.
 # The length is read unsigned here, so the sentinel arrives as 2**64-1 and has
 # to be checked explicitly.
 CAPTURE_FAILED_SIZE = (1 << 64) - 1
@@ -137,13 +135,13 @@ def ensure_clean_dirs():
             except OSError:
                 pass
     BASE_DIR.mkdir(parents=True, exist_ok=True)
-    # A root-owned tree is left behind by the eBPF backend and cannot be
+    # A root-owned tree is left behind by bpflog and cannot be
     # removed by a later unprivileged run. Errors are ignored above, so the
     # cause would otherwise surface as an opaque PermissionError later.
     if not os.access(BASE_DIR, os.W_OK):
         raise RuntimeError(
             f"{BASE_DIR} exists but is not writable by uid {os.geteuid()}; "
-            f"it was most likely left behind by a root (eBPF) run. "
+            f"it was most likely left behind by a root (bpflog) run. "
             f"Remove it and retry:  sudo rm -rf {BASE_DIR}")
     for d in (MOUNT_DIR, PLAIN_DIR, APPLY_DIR):
         d.mkdir(parents=True, exist_ok=True)
@@ -175,7 +173,7 @@ def run_apply(statediff_file=None, apply_dir=None):
 
     The backends disagree about how a replay is invoked: fuselog-apply reads
     the batch path from FUSELOG_STATEDIFF_FILE and wants a trailing-slash
-    target, statediff_apply_vfs takes both positionally. Callers go through
+    target, bpflog-apply takes both positionally. Callers go through
     here instead of building that command themselves."""
     return BACKEND.run_apply(
         STATEDIFF_FILE if statediff_file is None else statediff_file,
@@ -331,13 +329,6 @@ def pick_op(rng, entries):
     # A/B the writeback path); op *semantics* are unchanged.
     if os.environ.get("FUZZ_NO_HARDLINK"):
         op_types = [o for o in op_types if o != OP_LINK]
-    # Ops the active backend cannot observe are dropped: A and B would be
-    # mutated while the capture stayed silent, so C would diverge over a gap
-    # the backend never claimed to cover. The eBPF probe set has no
-    # vfs_link/vfs_symlink/setattr hook, so chmod, chown, link and symlink are
-    # excluded -- recorded in capture_backend.EBPF_UNSUPPORTED_OPS.
-    if BACKEND.unsupported_ops:
-        op_types = [o for o in op_types if o not in BACKEND.unsupported_ops]
     cur_uid = os.getuid()
     cur_gid = os.getgid()
 
@@ -583,7 +574,7 @@ def dump_failure(seed, op_log, payload, fuselog_log_path):
     """Save artifacts for offline reproduction."""
     dump_dir = Path(f"/tmp/fuselog-fuzz-fail-{seed}")
     if dump_dir.exists():
-        # A dump left by a root (eBPF) run cannot be removed by a later
+        # A dump left by a root (bpflog) run cannot be removed by a later
         # unprivileged one. Errors are ignored so that saving the artifacts is
         # never what surfaces instead of the failure they describe; a
         # pid-suffixed sibling is used if the original cannot be cleared.
@@ -622,7 +613,7 @@ def main():
     if problem:
         log(f"error: [{BACKEND.name}] {problem}")
         log("       build with ./bin/build_xdn_fuselog.sh cpp (fuselog)")
-        log("       or make -C experiments/eBPF all (ebpf)")
+        log("       or make -C experiments/bpflog all (bpflog)")
         return 2
 
     seed = args.seed if args.seed is not None else int(time.time())

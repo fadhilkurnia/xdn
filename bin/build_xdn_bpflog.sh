@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 
-# Build the eBPF state diff recorder and install the binaries expected by XDN.
+# Build bpflog, the eBPF state diff recorder, and install the binaries expected by XDN.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-EBPF_DIR="$PROJECT_ROOT/experiments/eBPF"
+BPFLOG_DIR="$PROJECT_ROOT/experiments/bpflog"
 BIN_DIR="$PROJECT_ROOT/bin"
 INSTALL_DIR="/usr/local/bin"
-BINARIES=(statediff_vfs statediff_apply_vfs)
+BINARIES=(bpflog bpflog-apply)
 
 if [[ "$(uname -s)" != "Linux" ]]; then
-  echo "Error: the eBPF state diff recorder can only be built on Linux." >&2
+  echo "Error: bpflog can only be built on Linux." >&2
   exit 1
 fi
 
@@ -28,12 +28,12 @@ if [[ ! -r /sys/kernel/btf/vmlinux ]]; then
   exit 1
 fi
 
-echo "Building eBPF state diff recorder binaries ..."
-make -C "$EBPF_DIR" all
+echo "Building bpflog binaries ..."
+make -C "$BPFLOG_DIR" all
 
 echo "Staging binaries in $BIN_DIR ..."
 for binary in "${BINARIES[@]}"; do
-  install -m 0755 "$EBPF_DIR/$binary" "$BIN_DIR/$binary"
+  install -m 0755 "$BPFLOG_DIR/$binary" "$BIN_DIR/$binary"
 done
 
 echo "Installing symlinks in $INSTALL_DIR ..."
@@ -51,4 +51,4 @@ for binary in "${BINARIES[@]}"; do
   fi
 done
 
-echo "eBPF state diff recorder build complete."
+echo "bpflog build complete."

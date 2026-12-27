@@ -1,0 +1,97 @@
+/* Interactive performance page (docs/performance.md, javascripts/perf.js).
+   Ink and lines come from the site theme; series and status colors are the
+   page's own and are always paired with a shape or a label. */
+#xdn-perf {
+  --ink: var(--md-default-fg-color);
+  --ink-2: var(--md-default-fg-color--light);
+  --line: var(--md-default-fg-color--lightest);
+  --surface: var(--md-default-bg-color);
+  --head: #257de0;
+  --base: #8a8f98;
+  --other: #f47230;
+  --bad: #c62f30;
+  --good: #006c10;
+  font-size: 14px;
+  line-height: 1.5;
+}
+#xdn-perf h2 { font-size: 20px; margin: 32px 0 8px; }
+#xdn-perf h3 { font-size: 15px; font-weight: 700; margin: 20px 0 6px; }
+#xdn-perf p { margin: 6px 0; }
+#xdn-perf .muted { color: var(--ink-2); }
+#xdn-perf .bad { color: var(--bad); font-weight: 700; }
+#xdn-perf .good { color: var(--good); }
+
+/* latest result, one card per protocol */
+#xdn-perf .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 12px; margin: 16px 0; }
+#xdn-perf .card { border: 1px solid var(--line); border-radius: 8px; padding: 12px 16px; }
+#xdn-perf .card-title { font-size: 15px; font-weight: 700; }
+#xdn-perf .stats { display: flex; flex-wrap: wrap; gap: 4px 28px; margin-top: 8px; }
+#xdn-perf .stat b { display: block; font-size: 20px; line-height: 1.3; }
+
+/* one row of filters above everything they scope */
+#xdn-perf .controls { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: flex-end; margin: 20px 0 10px; }
+#xdn-perf .control-label { display: block; font-size: 12px; color: var(--ink-2); margin-bottom: 2px; }
+#xdn-perf .segments { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+#xdn-perf .segments button { padding: 5px 11px; font-size: 13px; cursor: pointer; color: var(--ink); }
+#xdn-perf .segments button + button { border-left: 1px solid var(--line); }
+#xdn-perf .segments button[aria-pressed="true"] { background: var(--ink); color: var(--surface); }
+#xdn-perf .segments button:not([aria-pressed="true"]):hover { background: var(--line); }
+#xdn-perf select { font: inherit; font-size: 13px; padding: 5px 8px; max-width: 100%; color: var(--ink);
+  background: var(--surface); border: 1px solid var(--line); border-radius: 6px; }
+#xdn-perf .action { font-size: 13px; padding: 5px 11px; border: 1px solid var(--line); border-radius: 6px; cursor: pointer; }
+#xdn-perf .action:hover:not(:disabled) { background: var(--line); }
+#xdn-perf .action:disabled { opacity: .4; cursor: default; }
+#xdn-perf :is(button, select, a, .chart):focus-visible { outline: 2px solid var(--head); outline-offset: 2px; }
+
+/* charts */
+#xdn-perf .chart { position: relative; }
+#xdn-perf svg { display: block; width: 100%; overflow: visible; }
+#xdn-perf svg text { font-size: 12px; fill: var(--ink-2); font-variant-numeric: tabular-nums; }
+#xdn-perf .grid { stroke: var(--line); }
+#xdn-perf .axis { stroke: var(--ink-2); }
+#xdn-perf .limit { stroke: var(--bad); stroke-dasharray: 5 4; }
+#xdn-perf .hit { cursor: pointer; }
+#xdn-perf .legend { display: flex; flex-wrap: wrap; gap: 4px 18px; font-size: 13px; color: var(--ink-2); margin: 6px 0; }
+#xdn-perf .legend span { display: inline-flex; align-items: center; gap: 6px; }
+#xdn-perf .legend svg { width: 14px; height: 14px; flex: none; }
+#xdn-perf .ramp { width: 80px; height: 10px; border-radius: 3px; background: linear-gradient(90deg, #9dc8f7, #0e3d7e); }
+#xdn-perf .tip { position: absolute; z-index: 2; pointer-events: none; width: max-content; max-width: 270px;
+  background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: 6px;
+  box-shadow: 0 3px 12px rgba(0, 0, 0, .16); padding: 8px 12px; font-size: 13px; }
+#xdn-perf .tip dl { display: grid; grid-template-columns: auto auto; gap: 1px 14px; margin: 4px 0 0; }
+#xdn-perf .tip dt { color: var(--ink-2); }
+#xdn-perf .tip dd { margin: 0; text-align: right; font-weight: 700; }
+
+/* selected night */
+#xdn-perf .panel { border: 1px solid var(--line); border-radius: 8px; padding: 4px 18px 18px; margin-top: 16px; }
+#xdn-perf .panel-head { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; margin-top: 12px; }
+#xdn-perf .panel-head h2 { margin: 0; flex: 1 1 auto; }
+#xdn-perf .columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); gap: 0 36px; }
+#xdn-perf .notice { border-left: 3px solid var(--other); padding: 4px 12px; margin: 12px 0; }
+#xdn-perf pre { font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow: auto;
+  background: var(--md-code-bg-color); padding: 10px; margin: 6px 0; }
+#xdn-perf .scroll { overflow-x: auto; }
+#xdn-perf table.data { border-collapse: collapse; width: 100%; font-size: 13px; font-variant-numeric: tabular-nums; }
+#xdn-perf table.data th, #xdn-perf table.data td { padding: 5px 10px; text-align: right; border-bottom: 1px solid var(--line); }
+#xdn-perf table.data :is(th, td):first-child { text-align: left; padding-left: 0; }
+#xdn-perf table.data thead th { color: var(--ink-2); font-weight: 400; vertical-align: bottom; }
+#xdn-perf table.data th button { cursor: pointer; color: inherit; font: inherit; }
+#xdn-perf table.data tbody th { font-weight: 400; }
+#xdn-perf table.nights :is(th, td) { white-space: nowrap; }
+#xdn-perf table.nights tbody tr { cursor: pointer; }
+#xdn-perf table.nights tbody tr:hover { background: var(--line); }
+#xdn-perf table.nights tr[aria-selected="true"] { box-shadow: inset 3px 0 0 var(--head); }
+#xdn-perf table.nights td:first-child { padding-left: 10px; }
+
+/* latency by stage: a waterfall, one bar per series in every row */
+#xdn-perf :is(.stage, .stage-axis) { display: grid; grid-template-columns: clamp(105px, 22%, 170px) 1fr; gap: 0 12px; }
+#xdn-perf :is(.stage, .stage-axis) > :last-child { margin-right: 48px; } /* room for the last value */
+#xdn-perf .stage { padding: 4px 0; border-bottom: 1px solid var(--line); }
+#xdn-perf .stage-axis { font-size: 12px; color: var(--ink-2); height: 20px; }
+#xdn-perf .stage-axis div { grid-column: 2; position: relative; }
+#xdn-perf .stage-axis span { position: absolute; transform: translateX(-50%); }
+#xdn-perf .stage-axis span:first-child { transform: none; }
+#xdn-perf .bar { display: flex; align-items: center; gap: 6px; height: 15px; font-size: 12px; white-space: nowrap; }
+#xdn-perf .bar i { box-sizing: border-box; flex: none; height: 9px; border-radius: 2px; min-width: 2px; background: var(--bar); }
+#xdn-perf .bar i.group { opacity: .4; }
+#xdn-perf .bar i.rest { background: none; border: 1.5px solid var(--bar); }

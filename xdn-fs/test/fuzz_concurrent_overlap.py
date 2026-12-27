@@ -16,10 +16,10 @@ What this stresses beyond fuzz_concurrent.py:
   - fid_mutex name-table inserts colliding on the SAME pathname
   - whether harvest+apply faithfully reproduces racy interleavings
 
-Known limitation: fuselog opens a file in fuselog_open WITHOUT capturing
-O_TRUNC, so a Python open(path, "wb") that truncates an existing file
-won't be captured. This test sidesteps that by using a custom
-OP_CREATE_AND_WRITE op that opens with O_CREAT only (no O_TRUNC).
+This test never truncates, because a truncate that races with a write has
+no fixed order (see ALL_OP_TYPES). A Python open(path, "wb") truncates too,
+so files are created with a custom OP_CREATE_AND_WRITE op that opens with
+O_CREAT only (no O_TRUNC).
 
 Run:
   ./xdn-fs/test/fuzz_concurrent_overlap.py
@@ -87,12 +87,6 @@ ALL_OP_TYPES = [
 # OP_TRUNCATE is intentionally excluded: a concurrent truncate + write
 # pair has the same push-vs-pwrite ordering race as overlapping writes,
 # and unlike writes, we can't sidestep it with thread-owned offsets.
-
-# The op list is built here rather than by fuzz_differential.pick_op(), so
-# the backend's unsupported-op mask is not inherited and is applied again.
-if BACKEND.unsupported_ops:
-    ALL_OP_TYPES = [o for o in ALL_OP_TYPES
-                    if o not in BACKEND.unsupported_ops]
 
 
 def gen_op(rng, thread_id):

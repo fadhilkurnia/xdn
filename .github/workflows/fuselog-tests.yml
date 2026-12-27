@@ -31,6 +31,8 @@ concurrency:
   group: fuselog-${{ github.ref }}
   cancel-in-progress: true
 
+# Runners are pinned to ubuntu-24.04, the same image as bpflog-tests.yml, so that
+# a change of ubuntu-latest cannot break these tests unnoticed.
 jobs:
   # ----------------------------------------------------------------------
   # L1: GoogleTest unit tests for compute_diff / merge_adjacent_chunks /
@@ -38,7 +40,7 @@ jobs:
   # ----------------------------------------------------------------------
   unit-tests:
     name: "🧪 L1 unit tests"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
@@ -57,7 +59,7 @@ jobs:
   # ----------------------------------------------------------------------
   differential:
     name: "🧪 L3 differential"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
@@ -85,12 +87,36 @@ jobs:
           if-no-files-found: ignore
 
   # ----------------------------------------------------------------------
+  # Capture cases: open(O_TRUNC), unlink + recreate, hard links, shared
+  # mmap and SQLite, harvested several times per run. Run against both C++
+  # recorders.
+  # ----------------------------------------------------------------------
+  capture-cases:
+    name: "🧪 capture cases"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: 📦 Install FUSE
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libfuse3-dev libzstd-dev fuse3
+          sudo modprobe fuse
+          sudo sed -i 's/#user_allow_other/user_allow_other/g' /etc/fuse.conf
+      - name: 🏗️ Build fuselog
+        run: ./bin/build_xdn_fuselog.sh cpp
+      - name: 🧪 Run test_capture_cases.py on fuselog
+        run: ./xdn-fs/test/test_capture_cases.py
+      - name: 🧪 Run test_capture_cases.py on fusenode
+        run: FUSELOG_BIN=$PWD/bin/fusenode ./xdn-fs/test/test_capture_cases.py
+
+  # ----------------------------------------------------------------------
   # L4 (disjoint): N threads on per-thread subtrees. Stresses the
   # lock-free Treiber-stack push_statediff path and fid_mutex.
   # ----------------------------------------------------------------------
   concurrent-disjoint:
     name: "🧪 L4 concurrent (disjoint subtrees)"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
@@ -124,7 +150,7 @@ jobs:
   # ----------------------------------------------------------------------
   concurrent-overlap:
     name: "🧪 L4 concurrent (overlapping paths)"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
@@ -172,7 +198,7 @@ jobs:
   # ----------------------------------------------------------------------
   harvest-invariant:
     name: "🧪 L4c harvest socket invariant"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
@@ -208,7 +234,7 @@ jobs:
   # ----------------------------------------------------------------------
   db-sqlite:
     name: "🧪 L5 SQLite"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
@@ -242,7 +268,7 @@ jobs:
   # ----------------------------------------------------------------------
   db-docker:
     name: "🧪 L5 ${{ matrix.db }}"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -289,10 +315,11 @@ jobs:
   # ----------------------------------------------------------------------
   all-fuselog-tests:
     name: "✅ all fuselog tests pass"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs:
       - unit-tests
       - differential
+      - capture-cases
       - concurrent-disjoint
       - concurrent-overlap
       - harvest-invariant

@@ -84,6 +84,8 @@ the C++ `fuselog`/`fuselog-apply` binaries:
 - **L3** — `fuzz_differential.py`: random fs ops on a live mount vs. a plain-dir
   POSIX oracle, replay the statediff, assert `tree(A) == tree(B) == tree(C)`.
   Seed is printed at startup; reproduce a failure with `--seed N`.
+- **Capture cases** — `test_capture_cases.py`: `open(O_TRUNC)`, unlink + recreate,
+  hard links, shared `mmap` and SQLite, with many harvests per run.
 - **L4** — `fuzz_concurrent.py` (disjoint subtrees) / `fuzz_concurrent_overlap.py`
   (shared path pool; ~5% known flake rate from a fid-reuse race).
 - **L5** — `fuzz_db.py --db {sqlite,postgres,mysql,mariadb,mongodb}`: run a real

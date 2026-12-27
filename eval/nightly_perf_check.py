@@ -18,6 +18,7 @@ react so the record is pushed before the job is failed.
 
 import argparse
 import json
+import os
 import statistics
 from datetime import datetime, timezone
 from pathlib import Path
@@ -66,6 +67,32 @@ def median_metrics(rounds: list) -> dict:
     return out
 
 
+def round_details(rounds: list) -> dict:
+    """Per-service list of every round behind the medians, load ladder included,
+    so the performance page can show the spread and not just the summary."""
+    services = {}
+    for rnd in rounds:
+        for name, svc in rnd.get("services", {}).items():
+            low = svc.get("low_load") or {}
+            services.setdefault(name, []).append({
+                "label": rnd.get("label"),
+                "p50_ms": low.get("p50_ms"),
+                "p99_ms": low.get("p99_ms"),
+                "max_tput_rps": (svc.get("max_tput") or {}).get("achieved_rps"),
+                # absent when the pass skipped throughput, as opposed to failing it
+                **({"ladder": svc["ladder"]} if "ladder" in svc else {}),
+                **({"error": svc["error"]} if "error" in svc else {}),
+            })
+    return services
+
+
+def run_url():
+    """Link to the workflow run that produced these results, when in Actions."""
+    server, repo, run_id = (os.environ.get(key) for key in (
+        "GITHUB_SERVER_URL", "GITHUB_REPOSITORY", "GITHUB_RUN_ID"))
+    return f"{server}/{repo}/actions/runs/{run_id}" if server and repo and run_id else None
+
+
 def pct(new, old):
     if new is None or old is None or old == 0:
         return None
@@ -74,6 +101,21 @@ def pct(new, old):
 
 def fmt(value, unit=""):
     return f"{value}{unit}" if value is not None else "n/a"
+
+
+def runner_summary(runner, calibration) -> list:
+    if not runner:
+        return []
+    cal = calibration or {}
+    return [
+        f"Runner: {fmt(runner.get('cpu_model'))}, {fmt(runner.get('vcpus'))} vCPUs, "
+        f"{fmt(runner.get('memory_gb'), ' GB')} memory, {fmt(runner.get('os'))}, "
+        f"image {fmt(runner.get('image_version'))}. "
+        f"sysbench CPU {fmt(cal.get('sysbench_cpu_1t_eps'), ' events/s')} (1 thread), "
+        f"fio fsync {fmt(cal.get('fio_fsync_ms'), ' ms')}, "
+        f"CPU steal {fmt(cal.get('cpu_steal_pct'), '%')}.",
+        "",
+    ]
 
 
 def main():
@@ -127,6 +169,13 @@ def main():
         "regression": bool(regressions),
         "regressions": regressions,
         "calibration": head_rounds[0].get("calibration"),
+        "calibration_rounds": [
+            {"label": rnd.get("label"), **(rnd.get("calibration") or {})}
+            for rnd in sorted(head_rounds + base_rounds, key=lambda r: r.get("timestamp") or "")],
+        "runner": head_rounds[0].get("runner"),
+        "run_url": run_url(),
+        "round_details": {"head": round_details(head_rounds),
+                          "base": round_details(base_rounds) if base_rounds else None},
     }
     Path(args.record).write_text(json.dumps(record) + "\n")
 
@@ -147,8 +196,14 @@ def main():
         lines.append(f"| {name} | max tput | {fmt(b.get('max_tput_rps'), ' rps')} "
                      f"| {fmt(h['max_tput_rps'], ' rps')} | {fmt(d.get('tput_pct'), '%')} |")
         for err in h["errors"]:
-            lines.append(f"| {name} | error | | `{err[:80]}` | |")
+            first_line = err.splitlines()[0] if err else ""
+            lines.append(f"| {name} | error | | `{first_line[:80]}` | |")
     lines.append("")
+    lines.extend(runner_summary(record["runner"], record["calibration"]))
+    for name, h in head.items():
+        for err in dict.fromkeys(h["errors"]):  # identical across rounds, usually
+            lines += [f"<details><summary>{name} error</summary>", "", "```",
+                      err.replace("```", "'''"), "```", "", "</details>", ""]
     for name, h in head.items():
         flow = h.get("flow")
         if not flow:

@@ -53,7 +53,7 @@ $(call allow-override,CC,$(CROSS_COMPILE)cc)
 $(call allow-override,LD,$(CROSS_COMPILE)ld)
 
 .PHONY: all
-all: statediff_vfs statediff_apply_vfs
+all: bpflog bpflog-apply
 
 # Fetch the build dependencies without building anything.
 .PHONY: deps
@@ -62,7 +62,7 @@ deps: $(BOOTSTRAP_DIR)
 .PHONY: clean
 clean:
 	$(call msg,CLEAN)
-	$(Q)rm -rf $(VFS_OUTPUT) statediff_vfs statediff_apply_vfs
+	$(Q)rm -rf $(VFS_OUTPUT) bpflog bpflog-apply
 
 # clean keeps the fetched dependencies. distclean drops them too, so the next
 # build needs the network again.
@@ -102,32 +102,44 @@ $(VMLINUX): | $(VFS_OUTPUT) $(BPFTOOL)
 	$(call msg,VMLINUX,$@)
 	$(Q)$(BPFTOOL) btf dump file /sys/kernel/btf/vmlinux format c > $@
 
-$(VFS_OUTPUT)/statediff_vfs.bpf.o: statediff_vfs.bpf.c include/statediff_vfs.h $(VMLINUX) $(LIBBPF_OBJ) | $(VFS_OUTPUT) $(BPFTOOL)
+$(VFS_OUTPUT)/bpflog.bpf.o: bpflog.bpf.c include/bpflog.h $(VMLINUX) $(LIBBPF_OBJ) | $(VFS_OUTPUT) $(BPFTOOL)
 	$(call msg,BPF,$@)
-	$(Q)$(CLANG) -g -O2 -target bpf -D__TARGET_ARCH_$(ARCH) \
+	$(Q)$(CLANG) -g -O2 -target bpf -mcpu=v3 -D__TARGET_ARCH_$(ARCH) \
 		     $(INCLUDES) $(CLANG_BPF_SYS_INCLUDES) \
-		     -c $< -o $(VFS_OUTPUT)/statediff_vfs.tmp.bpf.o
-	$(Q)$(BPFTOOL) gen object $@ $(VFS_OUTPUT)/statediff_vfs.tmp.bpf.o
+		     -c $< -o $(VFS_OUTPUT)/bpflog.tmp.bpf.o
+	$(Q)$(BPFTOOL) gen object $@ $(VFS_OUTPUT)/bpflog.tmp.bpf.o
 
-$(VFS_OUTPUT)/statediff_vfs.skel.h: $(VFS_OUTPUT)/statediff_vfs.bpf.o | $(VFS_OUTPUT) $(BPFTOOL)
+$(VFS_OUTPUT)/bpflog.skel.h: $(VFS_OUTPUT)/bpflog.bpf.o | $(VFS_OUTPUT) $(BPFTOOL)
 	$(call msg,GEN-SKEL,$@)
 	$(Q)$(BPFTOOL) gen skeleton $< > $@
 
-$(VFS_OUTPUT)/statediff_vfs.o: statediff_vfs.c include/statediff_vfs.h $(VFS_OUTPUT)/statediff_vfs.skel.h | $(VFS_OUTPUT)
+$(VFS_OUTPUT)/bpflog.o: bpflog.c include/bpflog.h include/known_bytes.h $(VFS_OUTPUT)/bpflog.skel.h | $(VFS_OUTPUT)
 	$(call msg,CC,$@)
 	$(Q)$(CC) $(CFLAGS) $(INCLUDES) -c $< -o $@
 
-$(VFS_OUTPUT)/statediff_apply_vfs.o: statediff_apply_vfs.c include/statediff_vfs.h | $(VFS_OUTPUT)
+$(VFS_OUTPUT)/known_bytes.o: known_bytes.c include/known_bytes.h include/bpflog.h | $(VFS_OUTPUT)
+	$(call msg,CC,$@)
+	$(Q)$(CC) $(CFLAGS) -O2 $(INCLUDES) -c $< -o $@
+
+$(VFS_OUTPUT)/bpflog_apply.o: bpflog_apply.c include/bpflog.h | $(VFS_OUTPUT)
 	$(call msg,CC,$@)
 	$(Q)$(CC) $(CFLAGS) $(INCLUDES) -c $< -o $@
 
-statediff_vfs: $(VFS_OUTPUT)/statediff_vfs.o $(LIBBPF_OBJ) | $(VFS_OUTPUT)
+bpflog: $(VFS_OUTPUT)/bpflog.o $(VFS_OUTPUT)/known_bytes.o $(LIBBPF_OBJ) | $(VFS_OUTPUT)
 	$(call msg,BINARY,$@)
-	$(Q)$(CC) $(CFLAGS) $^ $(ALL_LDFLAGS) -lelf -lz -o $@
+	$(Q)$(CC) $(CFLAGS) $^ $(ALL_LDFLAGS) -lelf -lz -lzstd -o $@
 
-statediff_apply_vfs: $(VFS_OUTPUT)/statediff_apply_vfs.o | $(VFS_OUTPUT)
+bpflog-apply: $(VFS_OUTPUT)/bpflog_apply.o | $(VFS_OUTPUT)
 	$(call msg,BINARY,$@)
-	$(Q)$(CC) $(CFLAGS) $^ $(ALL_LDFLAGS) -o $@
+	$(Q)$(CC) $(CFLAGS) $^ $(ALL_LDFLAGS) -lzstd -o $@
+
+# Needs neither root nor BTF, unlike the tests in xdn-fs/test.
+.PHONY: test
+test: known_bytes.c known_bytes_test.c include/known_bytes.h include/bpflog.h | $(VFS_OUTPUT)
+	$(call msg,TEST,known_bytes)
+	$(Q)$(CC) $(CFLAGS) -O1 -fsanitize=address,undefined -Iinclude \
+		known_bytes.c known_bytes_test.c -o $(VFS_OUTPUT)/known_bytes_test
+	$(Q)$(VFS_OUTPUT)/known_bytes_test
 
 .DELETE_ON_ERROR:
 .SECONDARY:

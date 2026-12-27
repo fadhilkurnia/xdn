@@ -15,7 +15,7 @@ should ever need to know it's specifically talking to a FUSE-based, C++
 implementation. Adding a second implementation means writing one new Driver
 subclass; nothing else changes.
 
-Two exist: FuselogV2Driver (FUSE mount, FLG3 batches) and EbpfDriver (VFS
+Two exist: FuselogV2Driver (FUSE mount, FLG3 batches) and BpflogDriver (VFS
 probes, VFS1 batches). They differ in what "writable_path" means -- a mount
 for the first, an ordinary traced directory for the second -- but both hand
 back the same DriverHandle, so the workload generator writes to it the same
@@ -227,8 +227,8 @@ class FuselogV2Driver(Driver):
         )
 
 
-class EbpfDriver(Driver):
-    """Drives the eBPF VFS capturer (experiments/eBPF/statediff_vfs).
+class BpflogDriver(Driver):
+    """Drives the eBPF recorder, bpflog (experiments/bpflog/bpflog).
 
     Differences from FuselogV2Driver that the harness has to care about:
 
@@ -238,7 +238,7 @@ class EbpfDriver(Driver):
         become true and must not be used as the readiness signal. The socket
         appearing is the only readiness signal there is.
       - It must run as root, and this process must be its direct parent:
-        in socket mode statediff_vfs stops once it is reparented (that is
+        in socket mode bpflog stops once it is reparented (that is
         what --no-parent-check suppresses), so it cannot be launched through
         sudo from an unprivileged harness. Fail early and clearly rather than
         hanging on a socket that will never appear.
@@ -248,11 +248,11 @@ class EbpfDriver(Driver):
         timeout.
     """
 
-    def __init__(self, ebpf_binary: str, work_root: str | None = None,
+    def __init__(self, bpflog_binary: str, work_root: str | None = None,
                  extra_env: dict | None = None, start_timeout: float = 30.0,
                  mmap_snapshot: bool = True):
-        self.ebpf_binary = ebpf_binary
-        self.work_root = work_root or tempfile.mkdtemp(prefix="ebpf_stress_")
+        self.bpflog_binary = bpflog_binary
+        self.work_root = work_root or tempfile.mkdtemp(prefix="bpflog_stress_")
         self.extra_env = extra_env or {}
         self.start_timeout = start_timeout
         # mmap stores are invisible without this. Anything that maps its files
@@ -270,9 +270,9 @@ class EbpfDriver(Driver):
     def start(self) -> DriverHandle:
         if os.geteuid() != 0:
             raise RuntimeError(
-                "EbpfDriver must run as root: loading BPF programs needs "
+                "BpflogDriver must run as root: loading BPF programs needs "
                 "privilege, the harvest socket is created 0600 and root-owned, "
-                "and statediff_vfs exits in socket mode once reparented, so it "
+                "and bpflog exits in socket mode once reparented, so it "
                 "cannot be launched via sudo from an unprivileged harness -- "
                 "re-run the whole harness under sudo"
             )
@@ -280,7 +280,7 @@ class EbpfDriver(Driver):
         run_id = uuid.uuid4().hex[:12]
         self._data_dir = os.path.join(self.work_root, f"data_{run_id}")
         self._socket_path = os.path.join(
-            tempfile.gettempdir(), f"ebpf_test_{run_id}.sock"
+            tempfile.gettempdir(), f"bpflog_test_{run_id}.sock"
         )
         # The capturer resolves and stats its target at startup, so the
         # directory has to exist before it is launched.
@@ -289,12 +289,12 @@ class EbpfDriver(Driver):
         env = dict(os.environ)
         env.update(self.extra_env)
 
-        cmd = [self.ebpf_binary]
+        cmd = [self.bpflog_binary]
         if self.mmap_snapshot:
             cmd.append("--mmap-snapshot")
         cmd += ["--socket", self._socket_path, self._data_dir]
 
-        self._log_path = os.path.join(self.work_root, f"ebpf_{run_id}.log")
+        self._log_path = os.path.join(self.work_root, f"bpflog_{run_id}.log")
         self._log_file = open(self._log_path, "w")
         self._proc = subprocess.Popen(
             cmd, env=env,
@@ -307,7 +307,7 @@ class EbpfDriver(Driver):
             writable_path=self._data_dir,
             harvest_socket_path=self._socket_path,
             parser=Vfs1Parser(),
-            # statediff_vfs closes the connection on any byte that is not
+            # bpflog closes the connection on any byte that is not
             # exactly 'g'; fuselog's "g\n" would kill the session.
             harvest_request=b"g",
         )
@@ -363,7 +363,7 @@ class EbpfDriver(Driver):
                     pass
             if self._proc.poll() is not None:
                 raise RuntimeError(
-                    f"statediff_vfs exited early (code {self._proc.returncode}) "
+                    f"bpflog exited early (code {self._proc.returncode}) "
                     f"before its harvest socket was ready\n"
                     f"--- tail of {self._log_path} ---\n"
                     f"{self.process_output()[-3000:]}"

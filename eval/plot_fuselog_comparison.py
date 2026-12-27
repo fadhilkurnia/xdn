@@ -8,7 +8,7 @@ and generates:
   - fuselog_mt_scaling.png: Throughput vs thread count (the key chart)
   - fuselog_capture_time.png: Statediff capture latency comparison
   - fuselog_sd_size.png: Statediff size distribution
-  - fuselog_config_sweep.png: Impact of coalescing/pruning/compression
+  - fuselog_config_sweep.png: Impact of diffing/pruning/compression
 
 Usage:
     python3 plot_fuselog_comparison.py [--results-dir DIR] [--output-dir DIR]

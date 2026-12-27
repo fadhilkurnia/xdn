@@ -14,8 +14,8 @@ Protocol confirmed from fuselogv2.cpp's sock_listener:
     connection afterwards)
   - close the connection ourselves once one batch has been fully parsed
 
-The eBPF capturer answers the same shape -- request byte, u64 length prefix,
-payload -- but is stricter about the request: statediff_vfs treats every byte
+bpflog answers the same shape -- request byte, u64 length prefix,
+payload -- but is stricter about the request: bpflog treats every byte
 it receives as a command and closes the connection on anything that is not
 'g', so the trailing newline fuselog tolerates would end the session. That is
 why the request is a constructor parameter instead of a hardcoded literal;

@@ -75,12 +75,12 @@ static int   safe_fd;     // file description of the mount point directory
 static mutex fid_mutex;   // protects filename_to_fid only
 
 // Set of underlying fds (the value stashed in fi->fh) that the application
-// opened with write access. This is the discriminator that replaces the
-// pid > 0 heuristic on the write path when writeback_cache is enabled: under
-// writeback_cache the kernel flushes an app's dirty pages from background
-// writeback threads that run with pid == 0, but those write upcalls still
-// carry the app's writable fi->fh. Recognizing the handle (rather than the
-// pid) lets us attribute — and capture — those deferred writes.
+// opened with write access. The kernel flushes dirty pages with pid == 0, so
+// the pid alone cannot tell that such a write is the app's. Dirty pages come
+// from stores through a shared mmap (in every configuration) and, with
+// writeback_cache enabled, also from plain write() calls. Those write upcalls
+// still carry a writable fi->fh of the app; recognizing the handle lets us
+// attribute — and capture — them.
 //
 // Populated in fuselog_open (app context, pid > 0), cleared in
 // fuselog_release. Guarded by its own mutex, disjoint from fid_mutex and
@@ -118,7 +118,7 @@ static bool getenv_bool(const char* name, bool default_val) {
 
 // important variables for storing statediff (configurable via env vars)
 static bool is_sd_capture  = true;   // set from FUSELOG_CAPTURE
-static bool is_sd_coalesce = true;   // set from WRITE_COALESCING
+static bool is_sd_diff     = true;   // set from WRITE_DIFFING, or the older WRITE_COALESCING
 static bool is_sd_prune    = true;   // set from FUSELOG_PRUNE
 static bool is_sd_compress = false;  // set from FUSELOG_COMPRESSION
 // When true, fuselog_init advertises FUSE_CAP_WRITEBACK_CACHE (if the kernel
@@ -155,6 +155,9 @@ struct statediff_action {
     uint32_t                      uid;
     uint32_t                      gid;
     uint32_t                      mode;
+    // UNLINK only: false when the file still has other hard links. Used by
+    // pruning; not part of the wire format.
+    bool                          is_last_link = true;
     statediff_action*             next = nullptr;
 
     const unsigned char* buffer_data() const {
@@ -195,7 +198,7 @@ static atomic<statediff_action*> statediff_head{nullptr};
 static atomic<uint64_t> total_cd_bytes{0};   // total bytes scanned
 static atomic<uint64_t> total_cd_ns{0};      // total ns spent in compute_diff
 static atomic<uint64_t> total_cd_calls{0};   // number of compute_diff calls
-					     // statediff_write_unit and COALESCE_ACTION_OVERHEAD live in fuselog_internal.h
+					     // statediff_write_unit and ACTION_OVERHEAD live in fuselog_internal.h
 const uint32_t min_width_coelasce = 0;      // 0, 32, or other size
 #define SD_TYPE_WRITE    0
 #define SD_TYPE_UNLINK   1
@@ -329,7 +332,8 @@ int main(int argc, char *argv[]) {
 	fuselog_socket_file = env_p;
     }
     is_sd_capture  = getenv_bool("FUSELOG_CAPTURE", true);
-    is_sd_coalesce = getenv_bool("WRITE_COALESCING", true);
+    is_sd_diff     = getenv_bool("WRITE_DIFFING",
+				 getenv_bool("WRITE_COALESCING", true));
     is_sd_prune    = getenv_bool("FUSELOG_PRUNE", true);
     is_sd_compress = getenv_bool("FUSELOG_COMPRESSION", false);
     is_writeback_cache = getenv_bool("FUSELOG_WRITEBACK_CACHE", false);
@@ -345,7 +349,7 @@ int main(int argc, char *argv[]) {
     logging(LOG_INFO, " Welcome to the FuselogFS for XDN\n");
     logging(LOG_INFO, " - fuselog socket file : %s\n", fuselog_socket_file);
     logging(LOG_INFO, " - sd_capture          : %s\n", is_sd_capture  ? "true" : "false");
-    logging(LOG_INFO, " - sd_coalesce         : %s\n", is_sd_coalesce ? "true" : "false");
+    logging(LOG_INFO, " - sd_diff             : %s\n", is_sd_diff     ? "true" : "false");
     logging(LOG_INFO, " - sd_prune            : %s\n", is_sd_prune    ? "true" : "false");
     logging(LOG_INFO, " - sd_compress         : %s\n", is_sd_compress ? "true" : "false");
     logging(LOG_INFO, " - writeback_cache     : %s\n", is_writeback_cache ? "true" : "false");
@@ -563,47 +567,44 @@ static int send_gathered_statediffs(int conn_fd) {
 
     statediff_action* serialized = head;
     if (is_sd_prune) {
-	// Pruning: O(n) two-pass scan. A fid's actions are only safe to drop
-	// when its lifecycle in this batch is unambiguous: exactly one
-	// create-equivalent action, an unlink-equivalent action, and no
-	// rename/link references. Multi-lifecycle fids (file deleted then
-	// recreated under the same fid) and rename-touched fids preserve all
-	// their actions, because a proper lifetime/rename-chain analysis is
-	// out of scope here.
-	unordered_set<uint64_t> unlinked_fids;
-	unordered_set<uint64_t> renamed_fids;
-	unordered_map<uint64_t, int> create_count;
-	for (statediff_action* p = head; p; p = p->next) {
-	    if (p->sd_type == SD_TYPE_UNLINK || p->sd_type == SD_TYPE_RMDIR) {
-		unlinked_fids.insert(p->fid);
-	    } else if (p->sd_type == SD_TYPE_RENAME ||
-		    p->sd_type == SD_TYPE_LINK) {
-		renamed_fids.insert(p->fid);
-		renamed_fids.insert(p->offset);
-	    } else if (p->sd_type == SD_TYPE_CREATE ||
-		    p->sd_type == SD_TYPE_MKDIR ||
-		    p->sd_type == SD_TYPE_SYMLINK) {
-		create_count[p->fid]++;
-	    }
-	}
-
-	// Pass 2: drop is_prunable actions for fids with a clean single-life
-	// cycle. Keep the UNLINK itself so the backup actually removes the
-	// file. Apply tolerates ENOENT on unlink.
+	// Pruning: O(n) scan from the newest action to the oldest. An action
+	// on a file is dropped only when a LATER action in this batch removes
+	// that file, so a file that is deleted and then recreated keeps
+	// everything that happened after its last deletion. The removal itself
+	// is always kept: the file may exist on the backup from an earlier
+	// batch, and apply tolerates ENOENT.
+	//
+	// `removed` holds the fids that a newer action removes. Two cases make
+	// a removal say nothing about the older actions:
+	//  - RENAME and LINK: the content may live on under another path. A
+	//    renamed directory moves files whose own fids never appear in the
+	//    RENAME, so either action clears the whole set.
+	//  - UNLINK of a file that has other hard links (is_last_link == false):
+	//    the writes made through this path are visible through the others.
+	//    This also holds if the path is later reused and removed for good.
+	unordered_set<uint64_t> removed;
 	statediff_action* pruned = nullptr;
 	for (statediff_action* p = head; p; ) {
 	    statediff_action* nxt = p->next;
-	    bool is_prunable = (p->sd_type == SD_TYPE_WRITE ||
-		    p->sd_type == SD_TYPE_TRUNCATE ||
-		    p->sd_type == SD_TYPE_CHMOD ||
-		    p->sd_type == SD_TYPE_CHOWN ||
-		    p->sd_type == SD_TYPE_CREATE);
-	    auto cc = create_count.find(p->fid);
-	    int ccount = (cc == create_count.end()) ? 0 : cc->second;
-	    bool fid_prunable = unlinked_fids.count(p->fid) &&
-		!renamed_fids.count(p->fid) &&
-		ccount <= 1;
-	    bool keep = !(is_prunable && fid_prunable);
+	    bool keep = true;
+	    switch (p->sd_type) {
+		case SD_TYPE_RENAME:
+		case SD_TYPE_LINK:
+		    removed.clear();
+		    break;
+		case SD_TYPE_UNLINK:
+		case SD_TYPE_RMDIR:
+		    if (p->is_last_link) removed.insert(p->fid);
+		    else removed.erase(p->fid);
+		    break;
+		case SD_TYPE_WRITE:
+		case SD_TYPE_TRUNCATE:
+		case SD_TYPE_CHMOD:
+		case SD_TYPE_CHOWN:
+		case SD_TYPE_CREATE:
+		    keep = removed.count(p->fid) == 0;
+		    break;
+	    }
 	    if (keep) {
 		p->next = pruned;
 		pruned = p;
@@ -925,14 +926,14 @@ static bool initialize_unix_socket() {
 
     // listen to the incoming connections in different thread.
     // WARNING: current implementation assume a single client (xdn-proxy)
-    auto sock_listener = [&]() {
+    // The thread outlives this function, so it must not capture any locals.
+    auto sock_listener = []() {
 	bool is_waiting = true;
 	while (is_waiting) {
-	    unsigned int socket_len;
 	    int          conn_fd;
 	    logging(LOG_INFO, ">> waiting for a connection ...\n");
 
-	    conn_fd = accept(socket_fd, (struct sockaddr*)&address, &socket_len);
+	    conn_fd = accept(socket_fd, NULL, NULL);
 	    if (conn_fd == -1) {
 		logging(LOG_ERROR, "failed to accept a connection\n");
 		continue;
@@ -1028,6 +1029,12 @@ static void *fuselog_init(struct fuse_conn_info *info,
                     "advertise FUSE_CAP_WRITEBACK_CACHE; running without it\n");
         }
     }
+
+    // Have the kernel turn open(O_TRUNC) into an open plus a separate truncate
+    // to size 0, which fuselog_truncate captures. libfuse asks for atomic
+    // O_TRUNC by default; the truncation would then happen inside
+    // fuselog_open, where nothing records it.
+    info->want &= ~FUSE_CAP_ATOMIC_O_TRUNC;
 
     /* Pick up changes from lower filesystem right away. This is
        also necessary for better hardlink support. When the kernel
@@ -1353,6 +1360,12 @@ static int fuselog_unlink(const char *orig_path) {
     logging(LOG_DEBUG, ">> unlink %s\n", orig_path);
 
     char *path = get_relative_path(orig_path);
+
+    // Must be read before the unlink. libfuse keeps this path locked while the
+    // handler runs, so no new link to the file can be made through it.
+    struct stat st;
+    bool is_last_link = !(lstat(path, &st) == 0 && st.st_nlink > 1);
+
     int   res  = unlink(path);
 
     if (res == -1) {
@@ -1380,6 +1393,7 @@ static int fuselog_unlink(const char *orig_path) {
 	    sd->sd_type = SD_TYPE_UNLINK;
 	    sd->fid     = cur_fid;
 	    sd->offset  = 0;
+	    sd->is_last_link = is_last_link;
 	    push_statediff(sd);
 	    fid_mutex.unlock();
 	}
@@ -1468,6 +1482,8 @@ static int fuselog_rename(const char *orig_from, const char *orig_to,
 		auto* sd = new statediff_action{};
 		sd->sd_type = SD_TYPE_UNLINK;
 		sd->fid     = from_fid;
+		struct stat st;
+		sd->is_last_link = !(lstat(to, &st) == 0 && st.st_nlink > 1);
 		push_statediff(sd);
 		fid_mutex.unlock();
 	    } else if (from_is_silly) {
@@ -1768,10 +1784,10 @@ static int fuselog_open(const char *orig_path, struct fuse_file_info *fi) {
 
     fi->fh = res;
 
-    // Remember write-capable handles so that under writeback_cache we can
-    // recognize (and capture) writes that the kernel later flushes for this
-    // file from a pid == 0 writeback thread. O_RDONLY is 0, so test the access
-    // mode explicitly rather than masking a zero-valued flag.
+    // Remember write-capable handles so that we can recognize (and capture)
+    // the dirty pages that the kernel later flushes for this file with
+    // pid == 0. O_RDONLY is 0, so test the access mode explicitly rather than
+    // masking a zero-valued flag.
     if ((open_flags & O_ACCMODE) != O_RDONLY) {
         mark_app_writable_fh((uint64_t) res);
     }
@@ -1816,7 +1832,13 @@ static int fuselog_write(const char *orig_path, const char *buf, size_t size,
     logging(LOG_INFO, ">> write size: %ld bytes, offset: %ld, path: %s\n", 
 	    size, offset, path);
 
-    if (fi == NULL) {
+    // A page flush (fi->writepage) can arrive on a handle that was opened with
+    // O_APPEND, where pwrite ignores the offset and appends the page to the
+    // file. Write such a page through a descriptor of our own.
+    bool is_own_fd = fi == NULL ||
+	(fi->writepage && (fcntl(fi->fh, F_GETFL) & O_APPEND));
+
+    if (is_own_fd) {
 	fd = open(path, O_WRONLY);
 	logging(LOG_INFO, "   + use a new fd=%d O_WRONLY\n", fd);
     } else {
@@ -1829,7 +1851,7 @@ static int fuselog_write(const char *orig_path, const char *buf, size_t size,
 		path, size, offset);
 	perror("   + reason: ");
 	res = -errno;
-	if (fi == NULL) close(fd);
+	if (is_own_fd) close(fd);
 	free(path);
 	return res;
     }
@@ -1837,28 +1859,24 @@ static int fuselog_write(const char *orig_path, const char *buf, size_t size,
     /* Discriminator for "this write carries genuine application data that must
      * enter the statediff". Two cases:
      *   1. Synchronous app write: runs in the application's context, pid > 0.
-     *      This is the ONLY case in the default (writeback_cache OFF) config,
-     *      so the predicate reduces to the historical `pid > 0` check and
-     *      behavior is byte-for-byte unchanged.
-     *   2. Deferred writeback write: with writeback_cache ON, the kernel
-     *      flushes the app's dirty pages from a background writeback thread
-     *      (pid == 0). That upcall still carries the app's writable fi->fh, so
-     *      we recognize it by handle ownership. Capturing it is exactly right
-     *      and does not double-count: under writeback_cache the app's write()
-     *      only dirties the page cache (no WRITE upcall) — the single WRITE
-     *      upcall per dirty range happens here, at flush time.
+     *   2. Page flush: the kernel writes back dirty pages with pid == 0. The
+     *      pages were dirtied by a store through a shared mmap or, with
+     *      writeback_cache ON, by a write() that only reached the page cache.
+     *      The upcall carries a writable fi->fh of the app, so we recognize it
+     *      by handle ownership. Nothing is counted twice: neither a store nor
+     *      a cached write() causes a WRITE upcall of its own.
      * The silly-renamed (.fuse_hiddenXXXX) exclusion is applied separately at
      * the capture site, matching the pre-existing structure. */
     bool is_app_write =
 	(fuse_get_context()->pid > 0) ||
-	(is_writeback_cache && fi != NULL && is_app_writable_fh((uint64_t) fi->fh));
+	(fi != NULL && is_app_writable_fh((uint64_t) fi->fh));
 
     /* Capturing the actual differences by getting the diff between existing data
      * and the to-be-written data.
      */
     int64_t num_diff = -1;            // the number of actual differences
-    vector<struct statediff_write_unit> coalesced_write;
-    if (is_sd_capture && is_sd_coalesce && is_app_write) {
+    vector<struct statediff_write_unit> changed_chunks;
+    if (is_sd_capture && is_sd_diff && is_app_write) {
 	int      fd_ro;
 	char     sd_buffer_rd[size];
 	ssize_t  rd_size;
@@ -1870,7 +1888,7 @@ static int fuselog_write(const char *orig_path, const char *buf, size_t size,
 	    logging(LOG_ERROR, "   + error: fail to open file to read old values\n");
 	    perror("   + reason: ");
 	    res = -errno;
-	    if (fi == NULL) close(fd);
+	    if (is_own_fd) close(fd);
 	    free(path);
 	    return res;
 	}
@@ -1881,7 +1899,7 @@ static int fuselog_write(const char *orig_path, const char *buf, size_t size,
 	    logging(LOG_ERROR, "   + error: failed to read old data\n");
 	    perror("   + reason: ");
 	    res = -errno;
-	    if (fi == NULL) close(fd);
+	    if (is_own_fd) close(fd);
 	    close(fd_ro);
 	    free(path);
 	    return res;
@@ -1893,7 +1911,7 @@ static int fuselog_write(const char *orig_path, const char *buf, size_t size,
 
 	chrono::steady_clock::time_point cd_t0;
 	if (log_level <= LOG_DEBUG) cd_t0 = chrono::steady_clock::now();
-	coalesced_write = compute_diff(
+	changed_chunks = compute_diff(
 		(const unsigned char*) sd_buffer_rd,
 		(const unsigned char*) buf,
 		(size_t) rd_size, size, (uint64_t) offset, min_width_coelasce);
@@ -1908,12 +1926,12 @@ static int fuselog_write(const char *orig_path, const char *buf, size_t size,
 	}
 
 	/* Calculate the number of different bytes */
-	if (coalesced_write.size() > 0) num_diff = 0;
-	for (const auto& cur_diff : coalesced_write) {
+	if (changed_chunks.size() > 0) num_diff = 0;
+	for (const auto& cur_diff : changed_chunks) {
 	    num_diff += cur_diff.size;
 	}
 
-    } // end of coalescing write statediff
+    } // end of diffing the write
 
     /* do the actual write */
     // The underlying fd does not carry O_DIRECT: fuselog_open strips it
@@ -1928,13 +1946,13 @@ static int fuselog_write(const char *orig_path, const char *buf, size_t size,
 		"[WRITE-FAIL] errno=%d (%s)\n",
 		path, size, offset, err, strerror(err));
 	res = -err;
-	if (fi == NULL) close(fd);
+	if (is_own_fd) close(fd);
 	free(path);
 	return res;
     }
 
     // Real effect landed on disk now. Timestamp before any capture
-    // bookkeeping (fid lookup, coalescing, push) so this reflects the true
+    // bookkeeping (fid lookup, diffing, push) so this reflects the true
     // write-completion instant, not the recording instant.
     trace_write_done(path, (uint64_t) offset, (uint64_t) size);
 
@@ -1946,15 +1964,9 @@ static int fuselog_write(const char *orig_path, const char *buf, size_t size,
 	   computed above) and does NOT land on a silly-renamed (.fuse_hiddenXXXX)
 	   inode — those bytes are about to be discarded when the last fd closes.
 
-	   FUSE writeback_cache landmine (now handled): a write delivered by a
-	   KERNEL WRITEBACK THREAD runs with pid == 0. The old `pid > 0` guard
-	   silently DROPPED those from the statediff — they reached the backing
-	   store (primary looked correct) but never entered the Paxos-replicated
-	   diff, so backups diverged. is_app_write closes that gap by recognizing
-	   the app's writable fi->fh, which the writeback upcall still carries, so
-	   writeback_cache can be enabled (FUSELOG_WRITEBACK_CACHE=1) safely. With
-	   writeback_cache OFF (the default), is_app_write == (pid > 0) and this is
-	   identical to the historical behavior. */
+	   Do not reduce is_app_write to a `pid > 0` check: page flushes run with
+	   pid == 0, and dropping them leaves the primary correct while the
+	   backups silently diverge. */
 	if (is_app_write && !is_silly_path(path)) {
 
 	    // get the file id (fid)
@@ -1968,23 +1980,23 @@ static int fuselog_write(const char *orig_path, const char *buf, size_t size,
 		filename_to_fid[path_str] = cur_fid;
 	    }
 
-	    if (is_sd_coalesce && coalesced_write.size() > 0) {
-		// Phase 1: Merge adjacent chunks whose gap < COALESCE_ACTION_OVERHEAD.
+	    if (is_sd_diff && changed_chunks.size() > 0) {
+		// Phase 1: Merge adjacent chunks whose gap < ACTION_OVERHEAD.
 		vector<statediff_write_unit> merged = merge_adjacent_chunks(
-			std::move(coalesced_write),
+			std::move(changed_chunks),
 			(const unsigned char*) buf, (uint64_t) offset,
-			COALESCE_ACTION_OVERHEAD);
+			ACTION_OVERHEAD);
 
-		// Phase 2: Compare coalesced cost vs raw cost. Use whichever is smaller.
-		// Coalesced cost: N * 25 + D (N actions, D total diff bytes)
+		// Phase 2: Compare diff cost vs raw cost. Use whichever is smaller.
+		// Diff cost: N * 25 + D (N actions, D total diff bytes)
 		// Raw cost:       1 * 25 + size (one action, full write buffer)
-		uint64_t coalesced_data = 0;
-		for (auto& m : merged) coalesced_data += m.size;
-		uint64_t coalesced_cost = merged.size() * COALESCE_ACTION_OVERHEAD + coalesced_data;
-		uint64_t raw_cost       = COALESCE_ACTION_OVERHEAD + size;
+		uint64_t diff_data = 0;
+		for (auto& m : merged) diff_data += m.size;
+		uint64_t diff_cost = merged.size() * ACTION_OVERHEAD + diff_data;
+		uint64_t raw_cost       = ACTION_OVERHEAD + size;
 
-		if (coalesced_cost < raw_cost) {
-		    // Coalescing wins: push merged chunks
+		if (diff_cost < raw_cost) {
+		    // Diffing wins: push merged chunks
 		    for (auto& m : merged) {
 			auto* sd = new statediff_action{};
 			sd->sd_type = SD_TYPE_WRITE;
@@ -2004,11 +2016,11 @@ static int fuselog_write(const char *orig_path, const char *buf, size_t size,
 		    push_statediff(sd);
 		    trace_push(cur_fid, (uint64_t) offset, (uint64_t) size);
 		}
-	    } else if (is_sd_coalesce) {
-		// Coalescing produced no diff chunks — no data changed, nothing to push.
+	    } else if (is_sd_diff) {
+		// Diffing produced no diff chunks — no data changed, nothing to push.
 	    }
 
-	    if (!is_sd_coalesce) {
+	    if (!is_sd_diff) {
 		auto* sd = new statediff_action{};
 		sd->sd_type = SD_TYPE_WRITE;
 		sd->fid     = cur_fid;
@@ -2028,11 +2040,11 @@ static int fuselog_write(const char *orig_path, const char *buf, size_t size,
 		sd_cap_time.count());
 
 	/* Debugging purposes: Logging the actual state differences */
-	if (coalesced_write.size() > 0) {
+	if (changed_chunks.size() > 0) {
 	    logging(LOG_INFO, "   + written %d diff bytes of %ld\n", num_diff, size);
 
 	    uint64_t print_count = 0;
-	    for (const auto& cur_diff : coalesced_write) {
+	    for (const auto& cur_diff : changed_chunks) {
 		logging(LOG_DEBUG, "     + %5ld..%5ld: \n",
 			cur_diff.offset,
 			cur_diff.offset + cur_diff.size - 1);
@@ -2062,12 +2074,12 @@ static int fuselog_write(const char *orig_path, const char *buf, size_t size,
 	    if (num_diff > (ssize_t) size) {
 		logging(LOG_ERROR, " ===== diff (%ld) is larger than size (%ld)\n\n\n", 
 			num_diff, size);
-		if (fi == NULL) close(fd);
+		if (is_own_fd) close(fd);
 		free(path);
 		return -1;
 	    }
 	}
-	if (is_sd_coalesce && num_diff == -1) {
+	if (is_sd_diff && num_diff == -1) {
 	    logging(LOG_INFO, "   + all written data is new\n");
 	}
 
@@ -2077,7 +2089,7 @@ static int fuselog_write(const char *orig_path, const char *buf, size_t size,
 	logging(LOG_INFO, "   + [WRITE-SUCCESS]\n");
     }
 
-    if (fi == NULL) close(fd);
+    if (is_own_fd) close(fd);
     free(path);
     return res;
 }
