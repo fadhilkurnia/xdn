@@ -878,8 +878,9 @@ function elf_arch() {
 
 # preflight_artifacts verifies, on the driver, that every artifact plain dist-init
 # uploads exists and was built for the hosts' architecture: the gigapaxos jar,
-# the xdn CLI binary, and the FUSE and bpflog state-diff binaries. These are hard
-# requirements unless their remote-build flags are set. Any problem prints the
+# the xdn CLI binary, and the FUSE state-diff binaries. These are hard
+# requirements unless their remote-build flags are set. The bpflog binaries are
+# optional: only the BPFLOG recorder needs them. Any problem prints the
 # build recipe and fails the whole dist-init before a single host is touched.
 # arg-1: 1 if --with-fuse was given (fuselog is then built on the hosts, so the
 #        prebuilt fuselog binaries are not required on the driver)
@@ -927,8 +928,10 @@ function preflight_artifacts() {
     done
   fi
 
-  # (4) bpflog capture + apply binaries, Linux ELF for every host architecture
-  if [ "$with_bpflog" -ne 1 ]; then
+  # (4) bpflog capture + apply binaries: optional, but not for a wrong architecture
+  local has_bpflog=0
+  if [ "$with_bpflog" -ne 1 ] && { [ -f "$bin_dir/bpflog" ] || [ -f "$bin_dir/bpflog-apply" ]; }; then
+    has_bpflog=1
     if [ ${#arches[@]} -gt 1 ]; then
       problems+=("bpflog   : hosts mix architectures (${arches[*]}) but bin/ holds one build; run dist-init per architecture or use --with-bpflog")
     fi
@@ -951,8 +954,10 @@ function preflight_artifacts() {
     fi
     if [ "$with_bpflog" -eq 1 ]; then
       remote_builds+=("bpflog")
-    else
+    elif [ "$has_bpflog" -eq 1 ]; then
       verified="$verified, bpflog"
+    else
+      echo " - bpflog            : not built, so the BPFLOG recorder will not be available"
     fi
     if [ ${#remote_builds[@]} -gt 0 ]; then
       echo " - artifacts         : $verified verified for ${arches[*]} (${remote_builds[*]} built on hosts)"
@@ -1032,9 +1037,6 @@ function install_core_dependencies() {
   CMD+=("sudo DEBIAN_FRONTEND=noninteractive apt-get update -q")
   CMD_DESC+=("install runtime packages (java 21 runtime, rsync, FUSE, bpflog, curl)")
   CMD+=('elf_runtime=libelf1; if apt-cache show libelf1t64 >/dev/null 2>&1; then elf_runtime=libelf1t64; fi; sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q ca-certificates curl gnupg rsync fuse3 libfuse3-3 libzstd1 "$elf_runtime" zlib1g openjdk-21-jre-headless')
-
-  CMD_DESC+=("verify kernel BTF for bpflog")
-  CMD+=("test -r /sys/kernel/btf/vmlinux")
 
   # install docker from docker's own repo (the Ubuntu one lags several majors)
   CMD_DESC+=("install docker - (0) preparation")
@@ -1198,8 +1200,9 @@ function upload_binaries() {
   fi
   CMD_DESC+=("link fuselog/fuserust binaries and verify they execute")
   CMD+=('bash -c '"'"'for b in fuselog fuselog-apply fuserust fuserust-apply; do chmod +x $HOME/xdn/bin/$b && sudo ln -sfn $HOME/xdn/bin/$b /usr/local/bin/$b; $b --help >/dev/null 2>&1; rc=$?; if [ $rc -eq 126 ] || [ $rc -eq 127 ]; then echo "$b cannot execute on this host (exit $rc)"; exit 1; fi; done'"'"'')
-  CMD_DESC+=("link bpflog state-diff binaries and verify they execute")
-  CMD+=('bash -c '"'"'for b in bpflog bpflog-apply; do chmod +x "$HOME/xdn/bin/$b" || exit 1; sudo ln -sfn "$HOME/xdn/bin/$b" "/usr/local/bin/$b" || exit 1; "/usr/local/bin/$b" >/dev/null 2>&1; rc=$?; if [ $rc -ne 1 ]; then echo "$b returned unexpected no-argument exit code $rc"; exit 1; fi; done'"'"'')
+  # bpflog (BPFLOG recorder) is optional, like fusenode. It also needs kernel BTF.
+  CMD_DESC+=("link bpflog if present and verify it executes")
+  CMD+=('bash -c '"'"'[ -f "$HOME/xdn/bin/bpflog" ] || exit 0; test -r /sys/kernel/btf/vmlinux || { echo "bpflog needs kernel BTF (/sys/kernel/btf/vmlinux)"; exit 1; }; for b in bpflog bpflog-apply; do chmod +x "$HOME/xdn/bin/$b" || exit 1; sudo ln -sfn "$HOME/xdn/bin/$b" "/usr/local/bin/$b" || exit 1; "/usr/local/bin/$b" >/dev/null 2>&1; rc=$?; if [ $rc -ne 1 ]; then echo "$b returned unexpected no-argument exit code $rc"; exit 1; fi; done'"'"'')
   # fusenode (FUSENODE recorder, /usr/local/bin/fusenode) is optional: linked when
   # the driver built it (or --with-fuse built it on the host), never required.
   CMD_DESC+=("link fusenode if present")
