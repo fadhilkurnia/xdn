@@ -54,7 +54,7 @@ static int emit(void *ctx, size_t start, size_t len)
 
 // Write what the file already has, except for a few bytes.
 static void random_write(struct known_bytes *k,
-			 const struct statediff_vfs_inode_key *key, int file)
+			 const struct bpflog_inode_key *key, int file)
 {
 	static unsigned char data[MAX_WRITE];
 	size_t offset = (size_t)(rand() % MAX_OFFSET);
@@ -84,7 +84,7 @@ static void random_write(struct known_bytes *k,
 static void random_step(struct known_bytes *k)
 {
 	int file = rand() % FILES;
-	struct statediff_vfs_inode_key key = { .dev = 1, .ino = file + 1 };
+	struct bpflog_inode_key key = { .dev = 1, .ino = file + 1 };
 	size_t offset = (size_t)(rand() % MAX_OFFSET);
 	size_t end;
 

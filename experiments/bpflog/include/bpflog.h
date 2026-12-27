@@ -1,29 +1,29 @@
 // SPDX-License-Identifier: (LGPL-2.1 OR BSD-2-Clause)
-#ifndef STATEDIFF_VFS_H
-#define STATEDIFF_VFS_H
+#ifndef BPFLOG_H
+#define BPFLOG_H
 
-#define STATEDIFF_VFS_NAME_LEN 256
+#define BPFLOG_NAME_LEN 256
 // Staging buffers in addition to one for each CPU.
-#define STATEDIFF_VFS_SPARE_SCRATCH 4
-#define STATEDIFF_VFS_MAX_WRITE_DATA_LEN (4 * 1024 * 1024)
+#define BPFLOG_SPARE_SCRATCH 4
+#define BPFLOG_MAX_WRITE_DATA_LEN (4 * 1024 * 1024)
 
 /*
  * This bounds a single vfs_write capture at 32 MiB and keeps the unrolled
  * return-probe path within the BPF verifier's instruction budget.
  */
-#define STATEDIFF_VFS_MAX_WRITE_CHUNKS 8
+#define BPFLOG_MAX_WRITE_CHUNKS 8
 
 /*
  * Ring buffer size, and the part of it that write reservations may not use. That
  * margin is for the events that do not reserve: create, rename, truncate, AIO.
  */
-#define STATEDIFF_VFS_RING_SIZE (64 * 1024 * 1024)
-#define STATEDIFF_VFS_RING_MARGIN (1024 * 1024)
+#define BPFLOG_RING_SIZE (64 * 1024 * 1024)
+#define BPFLOG_RING_MARGIN (1024 * 1024)
 
 // "VFS1" file signature.
-#define STATEDIFF_VFS_MAGIC 0x31534656U
-#define STATEDIFF_VFS_VERSION 1
-#define STATEDIFF_VFS_DEFAULT_OUTPUT "statediff_vfs.sd"
+#define BPFLOG_MAGIC 0x31534656U
+#define BPFLOG_VERSION 1
+#define BPFLOG_DEFAULT_OUTPUT "bpflog.sd"
 
 /*
  * A socket client sends 'g' and receives a little-endian 64-bit length followed
@@ -35,9 +35,9 @@
  * batch with 'g' and throwing it away is not the same: later batches may hold
  * only what changed since that one.
  */
-#define STATEDIFF_VFS_SOCKET_GET 'g'
-#define STATEDIFF_VFS_SOCKET_CLEAR 'c'
-#define STATEDIFF_VFS_SOCKET_ERROR_SIZE (~0ULL)
+#define BPFLOG_SOCKET_GET 'g'
+#define BPFLOG_SOCKET_CLEAR 'c'
+#define BPFLOG_SOCKET_ERROR_SIZE (~0ULL)
 
 #define SD_VFS_EVENT_F_TRUNCATED 0x0001
 #define SD_VFS_ZERO_RANGE_F_KEEP_SIZE 0x0001
@@ -49,7 +49,7 @@
  */
 #define SD_VFS_EVENT_F_TENTATIVE 0x0002
 
-enum statediff_vfs_op {
+enum bpflog_op {
 	SD_VFS_OP_INVALID = 0,
 	SD_VFS_OP_CREATE = 1,
 	SD_VFS_OP_WRITE = 2,
@@ -115,24 +115,24 @@ enum statediff_vfs_op {
  * the inode lock is still held, so ring-buffer order is mutation order. Any other
  * filesystem falls back to the return hooks, which run after the lock is gone.
  */
-#define STATEDIFF_VFS_EXT4_MAGIC 0xEF53U
-#define STATEDIFF_VFS_F2FS_MAGIC 0xF2F52010U
-#define STATEDIFF_VFS_XFS_MAGIC 0x58465342U
+#define BPFLOG_EXT4_MAGIC 0xEF53U
+#define BPFLOG_F2FS_MAGIC 0xF2F52010U
+#define BPFLOG_XFS_MAGIC 0x58465342U
 
 static inline __attribute__((always_inline)) int
-statediff_vfs_fs_is_ordered(unsigned int magic)
+bpflog_fs_is_ordered(unsigned int magic)
 {
-	return magic == STATEDIFF_VFS_EXT4_MAGIC ||
-	       magic == STATEDIFF_VFS_F2FS_MAGIC ||
-	       magic == STATEDIFF_VFS_XFS_MAGIC;
+	return magic == BPFLOG_EXT4_MAGIC ||
+	       magic == BPFLOG_F2FS_MAGIC ||
+	       magic == BPFLOG_XFS_MAGIC;
 }
 
-struct statediff_vfs_inode_key {
+struct bpflog_inode_key {
 	unsigned long long dev;
 	unsigned long long ino;
 };
 
-#define STATEDIFF_VFS_EVENT_FIELDS \
+#define BPFLOG_EVENT_FIELDS \
 	unsigned int op; \
 	long long ret; \
 	unsigned int mode; \
@@ -142,28 +142,28 @@ struct statediff_vfs_inode_key {
 	unsigned long long cookie; \
 	unsigned int is_dir; \
 	unsigned int data_len; \
-	struct statediff_vfs_inode_key parent; \
-	struct statediff_vfs_inode_key object; \
-	struct statediff_vfs_inode_key new_parent; \
-	struct statediff_vfs_inode_key new_object; \
-	char name[STATEDIFF_VFS_NAME_LEN]; \
-	char new_name[STATEDIFF_VFS_NAME_LEN];
+	struct bpflog_inode_key parent; \
+	struct bpflog_inode_key object; \
+	struct bpflog_inode_key new_parent; \
+	struct bpflog_inode_key new_object; \
+	char name[BPFLOG_NAME_LEN]; \
+	char new_name[BPFLOG_NAME_LEN];
 
-struct statediff_vfs_event {
-	STATEDIFF_VFS_EVENT_FIELDS
+struct bpflog_event {
+	BPFLOG_EVENT_FIELDS
 	char data[];
 };
 
-struct statediff_vfs_event_storage {
-	STATEDIFF_VFS_EVENT_FIELDS
-	char data[STATEDIFF_VFS_MAX_WRITE_DATA_LEN];
+struct bpflog_event_storage {
+	BPFLOG_EVENT_FIELDS
+	char data[BPFLOG_MAX_WRITE_DATA_LEN];
 };
 
-#define STATEDIFF_VFS_EVENT_HEADER_LEN \
-	((unsigned int)__builtin_offsetof(struct statediff_vfs_event, data))
+#define BPFLOG_EVENT_HEADER_LEN \
+	((unsigned int)__builtin_offsetof(struct bpflog_event, data))
 
 // Capture errors are counted so userspace can reject incomplete batches.
-struct statediff_vfs_stats {
+struct bpflog_stats {
 	unsigned long long ringbuf_drops;
 	unsigned long long write_bytes_dropped;
 	unsigned long long path_read_failures;
@@ -176,7 +176,7 @@ struct statediff_vfs_stats {
 };
 
 // These packed structures define the serialized VFS1 batch format.
-struct statediff_vfs_file_header {
+struct bpflog_file_header {
 	unsigned int magic;
 	unsigned short version;
 	unsigned short flags;
@@ -184,7 +184,7 @@ struct statediff_vfs_file_header {
 	unsigned long long payload_size;
 } __attribute__((packed));
 
-struct statediff_vfs_record_header {
+struct bpflog_record_header {
 	unsigned long long seq;
 	unsigned int op;
 	unsigned int flags;

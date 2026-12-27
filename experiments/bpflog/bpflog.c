@@ -26,8 +26,8 @@
 #include <bpf/libbpf.h>
 #include <zstd.h>
 #include "known_bytes.h"
-#include "statediff_vfs.h"
-#include "statediff_vfs.skel.h"
+#include "bpflog.h"
+#include "bpflog.skel.h"
 
 #ifndef RENAME_NOREPLACE
 #define RENAME_NOREPLACE (1U << 0)
@@ -71,11 +71,11 @@ static int compress_batches = 0;
 static unsigned long diff_cache = 64UL << 20;
 
 // Ring buffer bytes. A small ring makes it easy to test what happens when full.
-static unsigned long ring_size = STATEDIFF_VFS_RING_SIZE;
+static unsigned long ring_size = BPFLOG_RING_SIZE;
 
 // Inode-to-path hash tables resolve kernel events within the tracked tree.
 struct path_entry {
-	struct statediff_vfs_inode_key key;
+	struct bpflog_inode_key key;
 	char *path;
 	struct path_entry *next;
 };
@@ -91,7 +91,7 @@ struct path_table {
  * bytes are read from the file when the batch is closed.
  */
 struct dirty_range {
-	struct statediff_vfs_inode_key key;
+	struct bpflog_inode_key key;
 	unsigned long long offset;
 	unsigned long long size;
 };
@@ -110,7 +110,7 @@ struct batch_record {
 	unsigned long long seq;
 	unsigned int op;
 	unsigned int flags;
-	struct statediff_vfs_inode_key key;
+	struct bpflog_inode_key key;
 	unsigned long long offset;
 	unsigned long long size;
 	unsigned int mode;
@@ -166,7 +166,7 @@ struct dio_tentative {
 	unsigned long long submit_size;
 	unsigned long long completion_order;
 	long long completion_res;
-	struct statediff_vfs_inode_key key;
+	struct bpflog_inode_key key;
 	char *path;
 	int submit_done;
 	int completion_seen;
@@ -212,19 +212,19 @@ static void sig_handler(int sig)
 	exiting = 1;
 }
 
-static int key_equal(const struct statediff_vfs_inode_key *a,
-		     const struct statediff_vfs_inode_key *b)
+static int key_equal(const struct bpflog_inode_key *a,
+		     const struct bpflog_inode_key *b)
 {
 	return a->dev == b->dev && a->ino == b->ino;
 }
 
-static int key_is_zero(const struct statediff_vfs_inode_key *key)
+static int key_is_zero(const struct bpflog_inode_key *key)
 {
 	return key->dev == 0 && key->ino == 0;
 }
 
 static void stat_to_key(const struct stat *st,
-			struct statediff_vfs_inode_key *key)
+			struct bpflog_inode_key *key)
 {
 	unsigned long long maj = major(st->st_dev);
 	unsigned long long min = minor(st->st_dev);
@@ -234,7 +234,7 @@ static void stat_to_key(const struct stat *st,
 }
 
 static size_t path_bucket(const struct path_table *t,
-			  const struct statediff_vfs_inode_key *key)
+			  const struct bpflog_inode_key *key)
 {
 	return ((key->ino ^ (key->dev << 40)) * 0x9E3779B97F4A7C15ULL >> 20) &
 	       (t->bucket_count - 1);
@@ -320,7 +320,7 @@ static int grow_event_batch(struct event_batch *b)
 
 /*
  * The kernel side emits one WRITE record per underlying event by design (see
- * writev_emit_seg()'s comment in statediff_vfs.bpf.c for why that is a
+ * writev_emit_seg()'s comment in bpflog.bpf.c for why that is a
  * BPF-verifier constraint, not a choice) -- a PostgreSQL WAL flush issuing a
  * single pwritev() across several pages produces one record per page. Rather
  * than pay that record count through the rest of the pipeline (Paxos proposal
@@ -334,7 +334,7 @@ static int grow_event_batch(struct event_batch *b)
  * genuinely separate writes that happen to abut.
  */
 // Adjacent writes are merged up to this size, which replay can still take.
-#define MAX_MERGED_WRITE STATEDIFF_VFS_MAX_WRITE_DATA_LEN
+#define MAX_MERGED_WRITE BPFLOG_MAX_WRITE_DATA_LEN
 
 static int merge_into_prev_write(struct event_batch *b, const char *path,
 				 unsigned int flags, unsigned long long offset,
@@ -385,7 +385,7 @@ static int merge_into_prev_write(struct event_batch *b, const char *path,
 }
 
 static int append_batch_record(struct runtime_state *rt, unsigned int op,
-			       const struct statediff_vfs_inode_key *key,
+			       const struct bpflog_inode_key *key,
 			       const char *path, const char *new_path,
 			       unsigned int flags, unsigned long long offset,
 			       unsigned long long size, unsigned int mode,
@@ -609,7 +609,7 @@ static struct dio_tentative *dio_find_completion_order(struct dio_table *t,
 }
 
 static struct path_entry *find_path(struct path_table *t,
-				    const struct statediff_vfs_inode_key *key)
+				    const struct bpflog_inode_key *key)
 {
 	struct path_entry *e;
 
@@ -728,7 +728,7 @@ static void dio_submit_done(struct runtime_state *rt,
 static void dio_note_completion(struct runtime_state *rt,
 				unsigned long long cookie,
 				long long res,
-				const struct statediff_vfs_inode_key *key,
+				const struct bpflog_inode_key *key,
 				const char *path)
 {
 	struct dio_tentative *e = dio_get_or_create(&rt->dios, cookie);
@@ -798,7 +798,7 @@ static unsigned long long batch_payload_size(const struct event_batch *b)
 	for (i = 0; i < b->count; i++) {
 		const struct batch_record *record = &b->records[i];
 
-		size += sizeof(struct statediff_vfs_record_header);
+		size += sizeof(struct bpflog_record_header);
 		size += strlen(record->path);
 		if (record->new_path)
 			size += strlen(record->new_path);
@@ -843,9 +843,9 @@ static int compress_encoded(char **buf, size_t *len)
 
 static int encode_batch(const struct event_batch *b, char **buf, size_t *len)
 {
-	struct statediff_vfs_file_header header = {
-		.magic = STATEDIFF_VFS_MAGIC,
-		.version = STATEDIFF_VFS_VERSION,
+	struct bpflog_file_header header = {
+		.magic = BPFLOG_MAGIC,
+		.version = BPFLOG_VERSION,
 		.record_count = b->count,
 		.payload_size = batch_payload_size(b),
 	};
@@ -859,7 +859,7 @@ static int encode_batch(const struct event_batch *b, char **buf, size_t *len)
 	out = put_bytes(*buf, &header, sizeof(header));
 	for (i = 0; i < b->count; i++) {
 		const struct batch_record *record = &b->records[i];
-		struct statediff_vfs_record_header entry = {
+		struct bpflog_record_header entry = {
 			.seq = record->seq,
 			.op = record->op,
 			.flags = record->flags,
@@ -929,7 +929,7 @@ static int write_batch_file(const struct event_batch *b, const char *path)
 }
 
 static int insert_path(struct path_table *t,
-		       const struct statediff_vfs_inode_key *key,
+		       const struct bpflog_inode_key *key,
 		       const char *path)
 {
 	struct path_entry *entry;
@@ -958,7 +958,7 @@ err:
 }
 
 static int upsert_path(struct path_table *t,
-		       const struct statediff_vfs_inode_key *key,
+		       const struct bpflog_inode_key *key,
 		       const char *path)
 {
 	struct path_entry *entry;
@@ -981,7 +981,7 @@ static int upsert_path(struct path_table *t,
 
 // Find one name of a file in a table that can hold several for each file.
 static struct path_entry *find_name(struct path_table *t,
-				    const struct statediff_vfs_inode_key *key,
+				    const struct bpflog_inode_key *key,
 				    const char *path)
 {
 	struct path_entry *e = find_path(t, key);
@@ -993,7 +993,7 @@ static struct path_entry *find_name(struct path_table *t,
 
 // Remove one name of a file, or all of them if `path` is NULL.
 static void remove_names(struct path_table *t,
-			 const struct statediff_vfs_inode_key *key,
+			 const struct bpflog_inode_key *key,
 			 const char *path)
 {
 	struct path_entry **link;
@@ -1135,7 +1135,7 @@ static int join_abs(const char *root, const char *rel, char *out,
 // root. An unknown parent yields a placeholder rather than a failure, so one
 // unresolved event cannot abort the capture.
 static int resolve_event_path(struct runtime_state *rt,
-			      const struct statediff_vfs_inode_key *parent,
+			      const struct bpflog_inode_key *parent,
 			      const char *name, char *out, size_t out_size)
 {
 	struct path_entry *entry;
@@ -1163,7 +1163,7 @@ static int resolve_event_path(struct runtime_state *rt,
 }
 
 /*
- * Only the filesystems in statediff_vfs_fs_is_ordered() report mutations from
+ * Only the filesystems in bpflog_fs_is_ordered() report mutations from
  * inside the inode lock. Capture works on any other, but two threads that change
  * the same bytes of one file may be recorded in the wrong order.
  */
@@ -1179,7 +1179,7 @@ static void warn_if_unordered_fs(const char *path)
 			path, strerror(errno));
 		return;
 	}
-	if (statediff_vfs_fs_is_ordered((unsigned int)fs.f_type))
+	if (bpflog_fs_is_ordered((unsigned int)fs.f_type))
 		return;
 	fprintf(stderr,
 		"WARNING: %s is not on ext4, F2FS, or XFS (filesystem magic "
@@ -1193,8 +1193,8 @@ static void warn_if_unordered_fs(const char *path)
 static int seed_dir(struct runtime_state *rt, const char *abs_path,
 		    const char *rel_path)
 {
-	struct statediff_vfs_inode_key key;
-	struct statediff_vfs_inode_key child_key;
+	struct bpflog_inode_key key;
+	struct bpflog_inode_key child_key;
 	unsigned char tracked = 1;
 	struct dirent *de;
 	struct stat st;
@@ -1257,7 +1257,7 @@ static int seed_dir(struct runtime_state *rt, const char *abs_path,
 }
 
 static int add_dirty_range(struct dirty_ranges *t,
-			   const struct statediff_vfs_inode_key *key,
+			   const struct bpflog_inode_key *key,
 			   unsigned long long offset, unsigned long long size)
 {
 	struct dirty_range *prev;
@@ -1335,7 +1335,7 @@ static void merge_dirty_ranges(struct dirty_ranges *t)
 static int read_back(struct runtime_state *rt, const struct dirty_range *range)
 {
 	struct path_entry *entry = find_path(&rt->files, &range->key);
-	struct statediff_vfs_inode_key key;
+	struct bpflog_inode_key key;
 	unsigned long long done = 0;
 	char abs_path[PATH_MAX];
 	struct stat st;
@@ -1366,15 +1366,15 @@ static int read_back(struct runtime_state *rt, const struct dirty_range *range)
 		return 1;
 	}
 
-	buf = malloc(STATEDIFF_VFS_MAX_WRITE_DATA_LEN);
+	buf = malloc(BPFLOG_MAX_WRITE_DATA_LEN);
 	if (!buf) {
 		close(fd);
 		return -1;
 	}
 	while (done < range->size) {
 		unsigned long long left = range->size - done;
-		size_t want = left < STATEDIFF_VFS_MAX_WRITE_DATA_LEN ?
-			(size_t)left : STATEDIFF_VFS_MAX_WRITE_DATA_LEN;
+		size_t want = left < BPFLOG_MAX_WRITE_DATA_LEN ?
+			(size_t)left : BPFLOG_MAX_WRITE_DATA_LEN;
 		ssize_t n = pread(fd, buf, want, (off_t)(range->offset + done));
 
 		if (n < 0 && errno == EINTR)
@@ -1410,7 +1410,7 @@ out:
  */
 static int snapshot_mmap_files(struct runtime_state *rt, int mmap_files_fd)
 {
-	struct statediff_vfs_inode_key cur, next;
+	struct bpflog_inode_key cur, next;
 	int first = 1;
 
 	while (bpf_map_get_next_key(mmap_files_fd, first ? NULL : &cur,
@@ -1452,7 +1452,7 @@ static int snapshot_mmap_files(struct runtime_state *rt, int mmap_files_fd)
 }
 
 // Append the record of an event, and fail the batch if that is not possible.
-static int record(struct runtime_state *rt, const struct statediff_vfs_event *e,
+static int record(struct runtime_state *rt, const struct bpflog_event *e,
 		  const char *path, const char *new_path, unsigned int flags)
 {
 	if (append_batch_record(rt, e->op, &e->object, path, new_path, flags,
@@ -1465,7 +1465,7 @@ static int record(struct runtime_state *rt, const struct statediff_vfs_event *e,
 }
 
 static void learn_file(struct runtime_state *rt,
-		       const struct statediff_vfs_inode_key *key,
+		       const struct bpflog_inode_key *key,
 		       const char *path)
 {
 	if (!key_is_zero(key) && upsert_path(&rt->files, key, path) < 0)
@@ -1473,7 +1473,7 @@ static void learn_file(struct runtime_state *rt,
 }
 
 static void learn_name(struct runtime_state *rt,
-		       const struct statediff_vfs_inode_key *key,
+		       const struct bpflog_inode_key *key,
 		       const char *path)
 {
 	if (!find_name(&rt->links, key, path) &&
@@ -1487,7 +1487,7 @@ static void learn_name(struct runtime_state *rt,
  * batch, unless the file is gone altogether.
  */
 static void forget_name(struct runtime_state *rt,
-			const struct statediff_vfs_inode_key *key,
+			const struct bpflog_inode_key *key,
 			const char *path, int last_link)
 {
 	struct path_entry *entry = find_path(&rt->files, key);
@@ -1514,7 +1514,7 @@ static void forget_name(struct runtime_state *rt,
  * order of the events, so it decides. Returns -1 if the inode has no known name.
  */
 static int correct_event_path(struct runtime_state *rt,
-			      const struct statediff_vfs_event *e, char *path,
+			      const struct bpflog_event *e, char *path,
 			      size_t path_size)
 {
 	struct path_entry *entry;
@@ -1542,7 +1542,7 @@ static int correct_event_path(struct runtime_state *rt,
  * content when the batch is closed.
  */
 static void import_file(struct runtime_state *rt,
-			const struct statediff_vfs_event *e, const char *path)
+			const struct bpflog_event *e, const char *path)
 {
 	struct path_entry *entry = find_path(&rt->links, &e->object);
 
@@ -1574,7 +1574,7 @@ static void import_file(struct runtime_state *rt,
 }
 
 static void handle_rename(struct runtime_state *rt,
-			  const struct statediff_vfs_event *e)
+			  const struct bpflog_event *e)
 {
 	unsigned int flags = e->flags & ~(SD_VFS_EVENT_F_FOREIGN |
 					  SD_VFS_EVENT_F_LAST_LINK);
@@ -1647,7 +1647,7 @@ static void handle_rename(struct runtime_state *rt,
 
 // A folio of a mapped file is being flushed, so its bytes may have changed.
 static void handle_writeback(struct runtime_state *rt,
-			     const struct statediff_vfs_event *e)
+			     const struct bpflog_event *e)
 {
 	struct path_entry *entry = find_path(&rt->files, &e->object);
 
@@ -1667,23 +1667,23 @@ static void handle_writeback(struct runtime_state *rt,
 static int handle_event(void *ctx, void *data, size_t data_sz)
 {
 	struct runtime_state *rt = ctx;
-	const struct statediff_vfs_event *e = data;
-	const struct statediff_vfs_inode_key *key = &e->object;
+	const struct bpflog_event *e = data;
+	const struct bpflog_inode_key *key = &e->object;
 	char path[PATH_MAX] = "";
 	unsigned int flags;
 	size_t expected_sz;
 	int in_tree;
 
-	if (data_sz < STATEDIFF_VFS_EVENT_HEADER_LEN)
+	if (data_sz < BPFLOG_EVENT_HEADER_LEN)
 		return 0;
-	if (e->data_len > STATEDIFF_VFS_MAX_WRITE_DATA_LEN) {
+	if (e->data_len > BPFLOG_MAX_WRITE_DATA_LEN) {
 		fprintf(stderr,
 			"Invalid VFS event payload length: data_sz=%zu data_len=%u\n",
 			data_sz, e->data_len);
 		rt->batch_error = 1;
 		return 0;
 	}
-	expected_sz = STATEDIFF_VFS_EVENT_HEADER_LEN + e->data_len;
+	expected_sz = BPFLOG_EVENT_HEADER_LEN + e->data_len;
 	if (data_sz < expected_sz) {
 		fprintf(stderr,
 			"Short VFS event from BPF: data_sz=%zu expected=%zu data_len=%u\n",
@@ -1881,7 +1881,7 @@ static void usage(const char *prog)
 		"  sudo %s [flags] --socket <socket_path> <target_dir>\n"
 		"\n"
 		"  target_dir  Directory tree to seed and capture.\n"
-		"  output_file Default: " STATEDIFF_VFS_DEFAULT_OUTPUT "\n"
+		"  output_file Default: " BPFLOG_DEFAULT_OUTPUT "\n"
 		"  socket_path Unix socket for incremental get-and-clear capture.\n"
 		"\n"
 		"Flags:\n"
@@ -1919,7 +1919,7 @@ static int parse_ring_size(const char *arg)
 	errno = 0;
 	size = strtoul(arg, &end, 0);
 	if (errno || end == arg || *end || (size & (size - 1)) ||
-	    size < 2UL * STATEDIFF_VFS_RING_MARGIN || size > 1UL << 30) {
+	    size < 2UL * BPFLOG_RING_MARGIN || size > 1UL << 30) {
 		fprintf(stderr,
 			"Invalid ring size %s: expected a power of two from "
 			"2 MiB to 1 GiB, in bytes\n", arg);
@@ -1929,8 +1929,8 @@ static int parse_ring_size(const char *arg)
 	return 0;
 }
 
-static int read_stats(struct statediff_vfs_bpf *skel,
-		      struct statediff_vfs_stats *stats)
+static int read_stats(struct bpflog_bpf *skel,
+		      struct bpflog_stats *stats)
 {
 	unsigned int key = 0;
 	int fd;
@@ -1945,7 +1945,7 @@ static int read_stats(struct statediff_vfs_bpf *skel,
 }
 
 static unsigned long long stats_loss_count(
-	const struct statediff_vfs_stats *stats)
+	const struct bpflog_stats *stats)
 {
 	return stats->ringbuf_drops + stats->write_bytes_dropped +
 		stats->path_read_failures + stats->payload_read_failures +
@@ -1990,7 +1990,7 @@ static int find_dentry_arg(const struct btf *btf, const char *name)
  * iomap_file_buffered_write() is absent from kernels built without iomap, which
  * cannot mount XFS either, so its program is disabled there.
  */
-static int select_kernel_programs(struct statediff_vfs_bpf *skel)
+static int select_kernel_programs(struct bpflog_bpf *skel)
 {
 	const struct btf_type *proto;
 	const struct btf_type *ret;
@@ -2080,7 +2080,7 @@ static int select_kernel_programs(struct statediff_vfs_bpf *skel)
  * kernels with full or lazy preemption (the only choices since Linux 7.0).
  * Each skipped run may be a change that no event reports.
  */
-static int read_skipped_runs(struct statediff_vfs_bpf *skel,
+static int read_skipped_runs(struct bpflog_bpf *skel,
 			     unsigned long long *skipped)
 {
 	struct bpf_program *prog;
@@ -2117,9 +2117,9 @@ static void warn_about_preemption(void)
 	fclose(fp);
 }
 
-static int check_capture_loss(struct statediff_vfs_bpf *skel)
+static int check_capture_loss(struct bpflog_bpf *skel)
 {
-	struct statediff_vfs_stats stats;
+	struct bpflog_stats stats;
 	unsigned long long skipped;
 	unsigned long long lost;
 
@@ -2249,13 +2249,13 @@ static int dio_completion_waits(const struct dio_table *t)
  * recorded after it. The event that settles it is moments away, so wait for it.
  * Events that arrive meanwhile join this batch in order.
  */
-static void wait_for_unsettled(struct statediff_vfs_bpf *skel,
+static void wait_for_unsettled(struct bpflog_bpf *skel,
 			       struct ring_buffer *rb, struct runtime_state *rt)
 {
 	unsigned long long deadline = monotonic_ms() + FALLOC_WAIT_MS;
 
 	while (rt->batch.tentative_count || dio_completion_waits(&rt->dios)) {
-		struct statediff_vfs_stats stats;
+		struct bpflog_stats stats;
 		int consumed;
 
 		// A dropped commit never arrives, so stop once anything was lost.
@@ -2294,7 +2294,7 @@ static void drain_events(struct ring_buffer *rb, struct runtime_state *rt)
 #define READ_BACK_ATTEMPTS 100
 
 // Turn every dirty range into WRITE records.
-static void read_back_all(struct statediff_vfs_bpf *skel,
+static void read_back_all(struct bpflog_bpf *skel,
 			  struct ring_buffer *rb, struct runtime_state *rt)
 {
 	int attempts = 0;
@@ -2349,12 +2349,12 @@ static void compact_batch(struct event_batch *b)
 #define NEVER_SEEN SIZE_MAX
 #define NOT_REMOVED (SIZE_MAX - 1)
 struct removed_file {
-	struct statediff_vfs_inode_key key;
+	struct bpflog_inode_key key;
 	size_t record;
 };
 
 static size_t removed_slot(const struct removed_file *t, size_t mask,
-			   const struct statediff_vfs_inode_key *key)
+			   const struct bpflog_inode_key *key)
 {
 	size_t i = (key->ino * 0x9e3779b97f4a7c15ULL ^ key->dev) & mask;
 
@@ -2490,7 +2490,7 @@ static int diff_batch(struct runtime_state *rt)
 					    rt->known, &record->key,
 					    record->offset, record->data,
 					    record->data_len,
-					    sizeof(struct statediff_vfs_record_header) +
+					    sizeof(struct bpflog_record_header) +
 					    strlen(record->path),
 					    add_split_write, &split) < 0)
 					goto err;
@@ -2546,7 +2546,7 @@ static int optimize_batch(struct runtime_state *rt)
 }
 
 // Collect everything that happened up to now, and fail closed if any is lost.
-static int close_batch(struct statediff_vfs_bpf *skel, struct ring_buffer *rb,
+static int close_batch(struct bpflog_bpf *skel, struct ring_buffer *rb,
 		       struct runtime_state *rt)
 {
 	drain_events(rb, rt);
@@ -2575,10 +2575,10 @@ static int close_batch(struct statediff_vfs_bpf *skel, struct ring_buffer *rb,
  * is set, drop it instead and answer with a zero length.
  */
 static int capture_and_send(struct capture_socket *sock, int discard,
-			    struct statediff_vfs_bpf *skel,
+			    struct bpflog_bpf *skel,
 			    struct ring_buffer *rb, struct runtime_state *rt)
 {
-	uint64_t wire_error = htole64(STATEDIFF_VFS_SOCKET_ERROR_SIZE);
+	uint64_t wire_error = htole64(BPFLOG_SOCKET_ERROR_SIZE);
 
 	if (close_batch(skel, rb, rt) < 0) {
 		// Tell the client that the batch is incomplete before closing.
@@ -2602,7 +2602,7 @@ static int capture_and_send(struct capture_socket *sock, int discard,
 }
 
 static int service_capture_socket(struct capture_socket *sock,
-				  struct statediff_vfs_bpf *skel,
+				  struct bpflog_bpf *skel,
 				  struct ring_buffer *rb,
 				  struct runtime_state *rt)
 {
@@ -2649,8 +2649,8 @@ static int service_capture_socket(struct capture_socket *sock,
 	for (i = 0; i < (size_t)received; i++) {
 		int rc;
 
-		if (commands[i] != STATEDIFF_VFS_SOCKET_GET &&
-		    commands[i] != STATEDIFF_VFS_SOCKET_CLEAR) {
+		if (commands[i] != BPFLOG_SOCKET_GET &&
+		    commands[i] != BPFLOG_SOCKET_CLEAR) {
 			fprintf(stderr, "Unknown capture command: 0x%02x\n",
 				(unsigned char)commands[i]);
 			close_capture_client(sock);
@@ -2658,7 +2658,7 @@ static int service_capture_socket(struct capture_socket *sock,
 		}
 
 		rc = capture_and_send(sock,
-				      commands[i] == STATEDIFF_VFS_SOCKET_CLEAR,
+				      commands[i] == BPFLOG_SOCKET_CLEAR,
 				      skel, rb, rt);
 		if (rc < 0)
 			return -1;
@@ -2672,7 +2672,7 @@ static int service_capture_socket(struct capture_socket *sock,
 
 int main(int argc, char **argv)
 {
-	struct statediff_vfs_bpf *skel = NULL;
+	struct bpflog_bpf *skel = NULL;
 	struct ring_buffer *rb = NULL;
 	struct runtime_state rt = {};
 	struct capture_socket capture_socket = {
@@ -2739,7 +2739,7 @@ int main(int argc, char **argv)
 	} else if (argc >= 2 && argc <= 3) {
 		target_dir = argv[1];
 		rt.output_path = argc == 3 ? argv[2] :
-			STATEDIFF_VFS_DEFAULT_OUTPUT;
+			BPFLOG_DEFAULT_OUTPUT;
 	} else {
 		usage(argv[0]);
 		return 1;
@@ -2793,7 +2793,7 @@ int main(int argc, char **argv)
 		}
 	}
 
-	skel = statediff_vfs_bpf__open();
+	skel = bpflog_bpf__open();
 	if (!skel) {
 		fprintf(stderr, "Failed to open BPF skeleton\n");
 		err = -1;
@@ -2815,7 +2815,7 @@ int main(int argc, char **argv)
 
 		if (ncpus < 1)
 			ncpus = 1;
-		slots = (unsigned int)ncpus + STATEDIFF_VFS_SPARE_SCRATCH;
+		slots = (unsigned int)ncpus + BPFLOG_SPARE_SCRATCH;
 		skel->rodata->cpu_count = (unsigned int)ncpus;
 		err = bpf_map__set_max_entries(skel->maps.event_scratch, slots);
 		if (!err)
@@ -2858,7 +2858,7 @@ int main(int argc, char **argv)
 		goto cleanup;
 	}
 
-	err = statediff_vfs_bpf__load(skel);
+	err = bpflog_bpf__load(skel);
 	if (err) {
 		fprintf(stderr, "Failed to load BPF skeleton: %d\n", err);
 		goto cleanup;
@@ -2877,7 +2877,7 @@ int main(int argc, char **argv)
 			resolved, strerror(errno));
 		goto cleanup;
 	}
-	err = statediff_vfs_bpf__attach(skel);
+	err = bpflog_bpf__attach(skel);
 	if (err) {
 		fprintf(stderr, "Failed to attach BPF programs: %d\n", err);
 		goto cleanup;
@@ -3020,7 +3020,7 @@ cleanup:
 		fprintf(stderr, "Discarding %zu unsent VFS record(s) on exit\n",
 			rt.batch.count);
 	ring_buffer__free(rb);
-	statediff_vfs_bpf__destroy(skel);
+	bpflog_bpf__destroy(skel);
 	if (rt.dios.count)
 		fprintf(stderr,
 			"Discarding %zu O_DIRECT write(s) still uncompleted at exit\n",

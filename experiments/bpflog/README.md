@@ -1,7 +1,7 @@
-# eBPF VFS state-diff recorder
+# bpflog: eBPF state-diff recorder
 
-`statediff_vfs` captures filesystem mutations under one directory tree;
-`statediff_apply_vfs` replays a captured `VFS1` batch under a target tree.
+`bpflog` captures filesystem mutations under one directory tree;
+`bpflog-apply` replays a captured `VFS1` batch under a target tree.
 
 ## Build
 
@@ -22,8 +22,8 @@ libbpf statically. `make clean` keeps them, `make distclean` removes them.
 Start the capturer, then stop it with `SIGINT` or `SIGTERM` to write the batch:
 
 ```bash
-sudo ./statediff_vfs <target_dir> [output.sd]
-./statediff_apply_vfs <output.sd> <backup_dir>
+sudo ./bpflog <target_dir> [output.sd]
+./bpflog-apply <output.sd> <backup_dir>
 ```
 
 ## Socket mode
@@ -31,7 +31,7 @@ sudo ./statediff_vfs <target_dir> [output.sd]
 Start the capturer and stop it with `SIGINT` or `SIGTERM`:
 
 ```bash
-sudo ./statediff_vfs --socket <socket_path> <target_dir>
+sudo ./bpflog --socket <socket_path> <target_dir>
 ```
 
 The client sends the byte `g` and reads an eight-byte little-endian length
@@ -56,7 +56,7 @@ and ignoring it is not enough, because later batches only hold what changed sinc
   page is sent in full. `--diff-cache BYTES` changes the size and `0` turns it
   off.
 - **Compression.** `--compress` sends a batch as a zstd frame if that is smaller.
-  It is off by default. `statediff_apply_vfs` recognizes both forms.
+  It is off by default. `bpflog-apply` recognizes both forms.
 
 Average size of the batch after a SQLite transaction that updates one row of
 about 200 bytes (`journal_mode` as given, 200 transactions):

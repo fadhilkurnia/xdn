@@ -7,13 +7,13 @@ onto the same directory. Every case checks tree(A) == tree(C) after its last
 harvest, and the content of A against what the application wrote.
 
 With the fuselog backend, every case runs with FUSELOG_WRITEBACK_CACHE off and
-on. test_ebpf_cases.py holds the cases that only concern the eBPF recorder.
+on. test_bpflog_cases.py holds the cases that only concern bpflog.
 
 Run:
   ./xdn-fs/test/test_capture_cases.py
   ./xdn-fs/test/test_capture_cases.py mmap        # only cases matching "mmap"
   FUSELOG_BIN=bin/fusenode ./xdn-fs/test/test_capture_cases.py
-  CAPTURE_BACKEND=ebpf ./xdn-fs/test/test_capture_cases.py      # as root
+  CAPTURE_BACKEND=bpflog ./xdn-fs/test/test_capture_cases.py      # as root
 """
 
 import mmap

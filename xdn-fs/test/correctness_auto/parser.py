@@ -13,9 +13,9 @@ Two concrete parsers exist:
   - FuselogV2Parser, matching the "version 2" (apply2()) layout in
     fuselog-apply.cpp, verified byte-for-byte against that source rather
     than inferred.
-  - Vfs1Parser, matching the "VFS1" layout produced by the eBPF capturer
-    (experiments/eBPF), verified against include/statediff_vfs.h and the
-    reader in statediff_apply_vfs.c.
+  - Vfs1Parser, matching the "VFS1" layout produced by bpflog
+    (experiments/bpflog), verified against include/bpflog.h and the
+    reader in bpflog_apply.c.
 
 They share nothing but this interface: FLG3 is fid-based and carries a file
 table, VFS1 is path-based and carries none. A third implementation gets its
@@ -366,12 +366,12 @@ FID_REFERENCING_TYPES = _KNOWN_TYPES
 
 
 # ---------------------------------------------------------------------------
-# VFS1 -- the eBPF capturer's batch layout
+# VFS1 -- bpflog's batch layout
 # ---------------------------------------------------------------------------
 #
-# Confirmed against experiments/eBPF/include/statediff_vfs.h (the struct
-# definitions), statediff_vfs.c (batch_payload_size/fill_record_header/
-# send_batch, the producer) and statediff_apply_vfs.c (the reader, which is
+# Confirmed against experiments/bpflog/include/bpflog.h (the struct
+# definitions), bpflog.c (batch_payload_size/fill_record_header/
+# send_batch, the producer) and bpflog_apply.c (the reader, which is
 # the authority on which record shapes are legal).
 #
 # The shape difference that matters: FLG3 registers every path in a per-batch
@@ -385,7 +385,7 @@ FID_REFERENCING_TYPES = _KNOWN_TYPES
 VFS1_MAGIC = 0x31534656          
 VFS1_VERSION = 1
 
-# enum statediff_vfs_op. The internal-only opcodes (MMAP, WRITEBACK, the
+# enum bpflog_op. The internal-only opcodes (MMAP, WRITEBACK, the
 # native-AIO staging events) are deliberately absent: userspace converts them
 # to their logical effects and must never serialize them, so seeing one in a
 # batch is a producer bug and is rejected.
@@ -424,23 +424,23 @@ _VFS1_OP_TO_SD_TYPE = {
     SD_VFS_OP_CHOWN: SD_TYPE_CHOWN,
 }
 
-# struct statediff_vfs_file_header: magic u32, version u16, flags u16,
+# struct bpflog_file_header: magic u32, version u16, flags u16,
 # record_count u64, payload_size u64 -- __attribute__((packed)).
 VFS1_FILE_HEADER = struct.Struct("<IHHQQ")
-# struct statediff_vfs_record_header: seq u64, op u32, flags u32, offset u64,
+# struct bpflog_record_header: seq u64, op u32, flags u32, offset u64,
 # size u64, mode u32, path_len u32, new_path_len u32, data_len u32 -- packed.
 VFS1_RECORD_HEADER = struct.Struct("<QIIQQIIII")
 assert VFS1_FILE_HEADER.size == 24, VFS1_FILE_HEADER.size
 assert VFS1_RECORD_HEADER.size == 48, VFS1_RECORD_HEADER.size
 
-# Mirrors MAX_REPLAY_DATA in statediff_apply_vfs.c, so this parser rejects
+# Mirrors MAX_REPLAY_DATA in bpflog_apply.c, so this parser rejects
 # exactly what the replay binary would reject.
 VFS1_MAX_DATA = 16 * 1024 * 1024
 _VFS1_PATH_MAX = 4096
 
 
 def vfs1_path_is_safe(path: str) -> bool:
-    """Mirror of path_is_safe() in statediff_apply_vfs.c.
+    """Mirror of path_is_safe() in bpflog_apply.c.
 
     A serialized path must stay relative and inside the target root, so an
     empty path, an absolute one, or any "." / ".." component is rejected.
@@ -452,7 +452,7 @@ def vfs1_path_is_safe(path: str) -> bool:
 
 
 class Vfs1Parser(WireFormatParser):
-    """Parser for the eBPF capturer's VFS1 batch layout.
+    """Parser for bpflog's VFS1 batch layout.
 
     Layout, little-endian throughout:
       - file header: magic u32 ("VFS1"), version u16, flags u16,
@@ -561,7 +561,7 @@ class Vfs1Parser(WireFormatParser):
     @staticmethod
     def _read_path(reader, length: int, idx: int, seq: int, which: str,
                    root_allowed: bool = False) -> str:
-        # read_string() in statediff_apply_vfs.c rejects a zero length and
+        # read_string() in bpflog_apply.c rejects a zero length and
         # anything at or past PATH_MAX before it reads a byte.
         if length == 0 or length >= _VFS1_PATH_MAX:
             raise ParseError(
@@ -584,7 +584,7 @@ class Vfs1Parser(WireFormatParser):
     @staticmethod
     def _check_shape(idx: int, seq: int, op: int, new_path, data_len: int,
                      size: int) -> None:
-        """Reject records whose shape statediff_apply_vfs.c would reject.
+        """Reject records whose shape bpflog_apply.c would reject.
 
         Each replay arm asserts that fields the operation does not use are
         absent, so a malformed batch fails closed instead of being applied

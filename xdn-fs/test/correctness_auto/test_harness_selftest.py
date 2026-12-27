@@ -9,9 +9,9 @@ injected orphaned fid) and confirms:
   - a batch with a statediff referencing a fid absent from its own file
     table is correctly caught as an ORPHANED_FID violation
 
-VFS1 (eBPF capturer):
+VFS1 (bpflog):
   - a well-formed batch produces zero violations
-  - the request really is a bare b"g": statediff_vfs closes the connection
+  - the request really is a bare b"g": bpflog closes the connection
     on any other byte, so fuselog's b"g\n" would kill the session
   - a batch whose header payload_size disagrees with the records it carries
     is caught as a framing PARSE_ERROR
@@ -116,7 +116,7 @@ def _build_vfs1_batch(records, payload_size=None):
 
     payload_size counts the records only -- header, paths and data -- and
     excludes the 24-byte file header, matching batch_payload_size() in
-    statediff_vfs.c. The override exists so a test can declare a size that
+    bpflog.c. The override exists so a test can declare a size that
     disagrees with the records and prove the mismatch is caught."""
     payload = b"".join(records)
     declared = len(payload) if payload_size is None else payload_size

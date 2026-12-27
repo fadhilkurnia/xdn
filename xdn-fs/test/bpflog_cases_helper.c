@@ -1,4 +1,4 @@
-// Writes that Python cannot issue, for test_ebpf_cases.py.
+// Writes that Python cannot issue, for test_bpflog_cases.py.
 //
 //   uring FILE [direct]   one 4 KiB io_uring write of 'U' at offset 4096
 //   aio-unlinked KEEP     libaio writes to a deleted file, then to KEEP, with

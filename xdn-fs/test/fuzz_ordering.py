@@ -22,15 +22,15 @@ Scenarios:
   resize     ftruncate vs. fallocate
   direct     O_DIRECT, single-threaded, partly falling back to the page cache
   rename     write vs. rename; not part of the default set, see
-             experiments/eBPF/README.md
+             experiments/bpflog/README.md
 
 write, truncate, and fallocate also have a -dsync variant in which the first
 writer uses O_DSYNC. It releases the inode lock long before the syscall returns,
 so a capturer that waits for the return gets most of those trials wrong.
 
 Run (the filesystem under test is the one that holds /tmp/xdn-fuselog):
-  sudo CAPTURE_BACKEND=ebpf ./xdn-fs/test/fuzz_ordering.py
-  sudo CAPTURE_BACKEND=ebpf ./xdn-fs/test/fuzz_ordering.py write truncate
+  sudo CAPTURE_BACKEND=bpflog ./xdn-fs/test/fuzz_ordering.py
+  sudo CAPTURE_BACKEND=bpflog ./xdn-fs/test/fuzz_ordering.py write truncate
 """
 
 import argparse

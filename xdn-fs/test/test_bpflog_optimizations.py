@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Checks that the eBPF recorder's optimizations take effect and are safe.
+"""Checks that bpflog's optimizations take effect and are safe.
 
 Diffing, pruning, and compression must make batches smaller without changing
 what a backup ends up with. Every case therefore looks at the records of a batch
 and also compares the trees. Run it as root:
-  CAPTURE_BACKEND=ebpf ./xdn-fs/test/test_ebpf_optimizations.py
-  CAPTURE_BACKEND=ebpf ./xdn-fs/test/test_ebpf_optimizations.py prune  # by name
+  CAPTURE_BACKEND=bpflog ./xdn-fs/test/test_bpflog_optimizations.py
+  CAPTURE_BACKEND=bpflog ./xdn-fs/test/test_bpflog_optimizations.py prune  # by name
 """
 
 import ctypes
@@ -268,18 +268,18 @@ def case_compress():
 
 
 def main():
-    if BACKEND.name != "ebpf":
-        log("error: run with CAPTURE_BACKEND=ebpf")
+    if BACKEND.name != "bpflog":
+        log("error: run with CAPTURE_BACKEND=bpflog")
         return 2
     problem = BACKEND.preflight()
     if problem:
         log(f"error: {problem}")
         return 2
-    flags = os.environ.get("EBPF_FLAGS", "")
+    flags = os.environ.get("BPFLOG_FLAGS", "")
     cases = select_cases(globals())
     failed = 0
     for case in cases:
-        os.environ["EBPF_FLAGS"] = flags + (
+        os.environ["BPFLOG_FLAGS"] = flags + (
             " --compress" if case[0] == "compress" else "")
         failed += run_cases([case])
     return finish(len(cases), failed)

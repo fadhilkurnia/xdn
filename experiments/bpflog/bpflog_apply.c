@@ -9,7 +9,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 #include <zstd.h>
-#include "statediff_vfs.h"
+#include "bpflog.h"
 
 #ifndef RENAME_NOREPLACE
 #define RENAME_NOREPLACE (1U << 0)
@@ -393,7 +393,7 @@ static const char *op_name(unsigned int op)
 }
 
 /*
- * Open a batch for reading. A batch from `statediff_vfs --compress` is a zstd
+ * Open a batch for reading. A batch from `bpflog --compress` is a zstd
  * frame, which is told apart by its first bytes and unpacked into memory. The
  * caller frees `*unpacked` after closing the file.
  */
@@ -452,7 +452,7 @@ static void usage(const char *prog)
 
 int main(int argc, char **argv)
 {
-	struct statediff_vfs_file_header header;
+	struct bpflog_file_header header;
 	const char *batch_path;
 	const char *target_root;
 	unsigned long long i;
@@ -496,15 +496,15 @@ int main(int argc, char **argv)
 	}
 
 	if (read_all(fp, &header, sizeof(header)) < 0 ||
-	    header.magic != STATEDIFF_VFS_MAGIC ||
-	    header.version != STATEDIFF_VFS_VERSION) {
+	    header.magic != BPFLOG_MAGIC ||
+	    header.version != BPFLOG_VERSION) {
 		fprintf(stderr, "Invalid VFS statediff file: %s\n", batch_path);
 		err = 1;
 		goto cleanup;
 	}
 
 	for (i = 0; i < header.record_count; i++) {
-		struct statediff_vfs_record_header record;
+		struct bpflog_record_header record;
 		char old_full[PATH_MAX];
 		char new_full[PATH_MAX];
 		char *path = NULL;

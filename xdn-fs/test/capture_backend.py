@@ -4,10 +4,10 @@
 The Layer 3/4/5 harnesses were written around a fuselog FUSE mount, but
 everything they do apart from starting and stopping it is mechanism-agnostic.
 That mechanism-specific part lives here, so the same harnesses can also drive
-the eBPF VFS capturer. The backend is picked with CAPTURE_BACKEND:
+bpflog, the eBPF recorder. The backend is picked with CAPTURE_BACKEND:
 
     fuselog (default)  FUSE mount; fuselog + fuselog-apply
-    ebpf               VFS probes; statediff_vfs + statediff_apply_vfs
+    bpflog             VFS probes; bpflog + bpflog-apply
 
 Each backend class below documents its own requirements.
 """
@@ -26,7 +26,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent.parent
 
 FUSELOG = "fuselog"
-EBPF = "ebpf"
+BPFLOG = "bpflog"
 
 
 def backend_name() -> str:
@@ -202,37 +202,37 @@ class FuselogBackend(CaptureBackend):
                               env=env, capture_output=True, text=True)
 
 
-class EbpfBackend(CaptureBackend):
-    """The eBPF VFS capturer: statediff_vfs + statediff_apply_vfs.
+class BpflogBackend(CaptureBackend):
+    """The eBPF recorder: bpflog + bpflog-apply.
 
-    Nothing is mounted. statediff_vfs attaches fentry/fexit/kprobe handlers to
+    Nothing is mounted. bpflog attaches fentry/fexit/kprobe handlers to
     the VFS layer and filters events to the subtree rooted at target_dir, so
     the harness writes to an ordinary directory and the capturer observes
     those writes out of band.
     """
 
-    name = EBPF
+    name = BPFLOG
     is_mount = False
 
     @property
     def capture_bin(self) -> Path:
         return Path(os.environ.get(
-            "EBPF_BIN", PROJECT_ROOT / "experiments" / "eBPF" / "statediff_vfs"))
+            "BPFLOG_BIN", PROJECT_ROOT / "experiments" / "bpflog" / "bpflog"))
 
     @property
     def apply_bin(self) -> Path:
         return Path(os.environ.get(
-            "EBPF_APPLY_BIN",
-            PROJECT_ROOT / "experiments" / "eBPF" / "statediff_apply_vfs"))
+            "BPFLOG_APPLY_BIN",
+            PROJECT_ROOT / "experiments" / "bpflog" / "bpflog-apply"))
 
     def preflight(self):
         missing = super().preflight()
         if missing:
             return missing
         if os.geteuid() != 0:
-            return ("the eBPF backend must run as root: loading BPF programs "
+            return ("bpflog must run as root: loading BPF programs "
                     "needs privilege, the harvest socket is created 0600 and "
-                    "root-owned, and statediff_vfs exits in socket mode once "
+                    "root-owned, and bpflog exits in socket mode once "
                     "it is reparented, so it cannot be launched via sudo from "
                     "an unprivileged harness -- re-run the whole harness "
                     "under sudo")
@@ -251,17 +251,17 @@ class EbpfBackend(CaptureBackend):
         # that maps its files -- SQLite's shm/WAL-index above all. Off by
         # default in the binary; on by default here because the L5 database
         # harnesses need it and it costs nothing for workloads that never mmap.
-        if os.environ.get("EBPF_MMAP_SNAPSHOT", "1") not in ("0", "false", ""):
+        if os.environ.get("BPFLOG_MMAP_SNAPSHOT", "1") not in ("0", "false", ""):
             cmd.append("--mmap-snapshot")
-        # On by default in the binary. EBPF_LOCK_ORDER=0 tests the path that
+        # On by default in the binary. BPFLOG_LOCK_ORDER=0 tests the path that
         # sends events after the inode lock is released.
-        if os.environ.get("EBPF_LOCK_ORDER", "1") in ("0", "false", ""):
+        if os.environ.get("BPFLOG_LOCK_ORDER", "1") in ("0", "false", ""):
             cmd.append("--no-lock-order")
         # A small ring buffer tests how writes are refused when it is full.
-        if os.environ.get("EBPF_RING_SIZE"):
-            cmd += ["--ring-size", os.environ["EBPF_RING_SIZE"]]
+        if os.environ.get("BPFLOG_RING_SIZE"):
+            cmd += ["--ring-size", os.environ["BPFLOG_RING_SIZE"]]
         # Any other flags, such as "--compress --no-prune".
-        cmd += os.environ.get("EBPF_FLAGS", "").split()
+        cmd += os.environ.get("BPFLOG_FLAGS", "").split()
         cmd += ["--socket", str(socket_path), str(target_dir)]
 
         log_file = open(log_path, "w")
@@ -270,7 +270,7 @@ class EbpfBackend(CaptureBackend):
         proc = subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT)
         # Attaching ~20 probes and loading the skeleton takes appreciably
         # longer than a FUSE mount, so allow more headroom than fuselog gets.
-        return _wait_for_socket(Path(socket_path), proc, "statediff_vfs",
+        return _wait_for_socket(Path(socket_path), proc, "bpflog",
                                 str(log_path), timeout=30.0)
 
     def stop(self, proc, target_dir):
@@ -295,7 +295,7 @@ class EbpfBackend(CaptureBackend):
             capture_output=True, text=True)
 
 
-_BACKENDS = {FUSELOG: FuselogBackend, EBPF: EbpfBackend}
+_BACKENDS = {FUSELOG: FuselogBackend, BPFLOG: BpflogBackend}
 
 
 def get_backend(name: str | None = None) -> CaptureBackend:

@@ -24,7 +24,7 @@ struct known_page {
 };
 
 struct known_file {
-	struct statediff_vfs_inode_key key;
+	struct bpflog_inode_key key;
 	struct known_page *pages;
 	struct known_file *hash_next;
 };
@@ -47,7 +47,7 @@ static size_t mix(unsigned long long a, unsigned long long b)
 }
 
 static struct known_file **file_slot(struct known_bytes *k,
-				     const struct statediff_vfs_inode_key *key)
+				     const struct bpflog_inode_key *key)
 {
 	struct known_file **slot =
 		&k->file_buckets[mix(key->ino, key->dev) % FILE_BUCKETS];
@@ -161,7 +161,7 @@ static void forget_in_page(struct known_bytes *k, struct known_page *p,
 }
 
 void known_bytes_forget(struct known_bytes *k,
-			const struct statediff_vfs_inode_key *key,
+			const struct bpflog_inode_key *key,
 			unsigned long long offset, unsigned long long end)
 {
 	struct known_file *file;
@@ -186,7 +186,7 @@ void known_bytes_forget(struct known_bytes *k,
 }
 
 static struct known_page *get_page(struct known_bytes *k,
-				   const struct statediff_vfs_inode_key *key,
+				   const struct bpflog_inode_key *key,
 				   unsigned long long index)
 {
 	struct known_file **fslot = file_slot(k, key);
@@ -284,7 +284,7 @@ static int compare(struct changes *c, size_t base, const unsigned char *old,
 }
 
 int known_bytes_write(struct known_bytes *k,
-		      const struct statediff_vfs_inode_key *key,
+		      const struct bpflog_inode_key *key,
 		      unsigned long long offset, const void *data, size_t len,
 		      size_t min_gap, known_bytes_emit emit, void *ctx)
 {

@@ -3,7 +3,7 @@
 #define KNOWN_BYTES_H
 
 #include <stddef.h>
-#include "statediff_vfs.h"
+#include "bpflog.h"
 
 /*
  * A bounded cache of file content that earlier records already carry. Services
@@ -25,7 +25,7 @@ void known_bytes_clear(struct known_bytes *k);
 
 // Forget [offset, end) of a file, or the whole file if that is [0, ULLONG_MAX).
 void known_bytes_forget(struct known_bytes *k,
-			const struct statediff_vfs_inode_key *key,
+			const struct bpflog_inode_key *key,
 			unsigned long long offset, unsigned long long end);
 
 /*
@@ -33,7 +33,7 @@ void known_bytes_forget(struct known_bytes *k,
  * closer than `min_gap` bytes are emitted as one, because each costs a record.
  */
 int known_bytes_write(struct known_bytes *k,
-		      const struct statediff_vfs_inode_key *key,
+		      const struct bpflog_inode_key *key,
 		      unsigned long long offset, const void *data, size_t len,
 		      size_t min_gap, known_bytes_emit emit, void *ctx);
 

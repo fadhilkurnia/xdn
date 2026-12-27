@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Regression cases for the eBPF recorder.
+"""Regression cases for bpflog.
 
 The recorder only sees the kernel functions it hooks, so each way of changing a
 file needs its own case. Run it as root:
-  CAPTURE_BACKEND=ebpf ./xdn-fs/test/test_ebpf_cases.py
-  CAPTURE_BACKEND=ebpf ./xdn-fs/test/test_ebpf_cases.py uring   # by name
+  CAPTURE_BACKEND=bpflog ./xdn-fs/test/test_bpflog_cases.py
+  CAPTURE_BACKEND=bpflog ./xdn-fs/test/test_bpflog_cases.py uring   # by name
 
 A change that the recorder cannot replay must fail the capture. It must never
 be left out of a batch that is reported as complete.
@@ -480,8 +480,8 @@ def mprotect_and_store(m, prot):
 
 def main():
     global HELPER
-    if BACKEND.name != "ebpf":
-        log("error: run with CAPTURE_BACKEND=ebpf")
+    if BACKEND.name != "bpflog":
+        log("error: run with CAPTURE_BACKEND=bpflog")
         return 2
     problem = BACKEND.preflight()
     if problem:
@@ -490,7 +490,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         HELPER = os.path.join(tmp, "helper")
         subprocess.run(["cc", "-O2", "-Wall", "-pthread", "-o", HELPER,
-                        str(SCRIPT_DIR / "ebpf_cases_helper.c")], check=True)
+                        str(SCRIPT_DIR / "bpflog_cases_helper.c")], check=True)
         cases = select_cases(globals())
         return finish(len(cases), run_cases(cases))
 
