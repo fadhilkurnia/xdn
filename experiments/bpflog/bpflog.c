@@ -42,13 +42,12 @@
 static volatile sig_atomic_t exiting;
 
 /*
- * Capture of writable-shared mmap content (SQLite's WAL-index/shm being the
- * motivating case). When on, each capture calls sync_file_range() on every
- * mmap'd file and reads the resulting writeback ranges out of the page
- * cache. That is the only way those bytes are seen -- mmap stores never reach
- * a VFS write hook -- but it also puts a flush barrier plus a userspace read
- * on the capture path. Off by default because it costs real latency. Turn it
- * on with --mmap-snapshot whenever capture completeness matters.
+ * Stores through a writable shared mapping never reach a VFS write hook. They are
+ * seen when the kernel writes the pages back, which msync() and fsync() force.
+ * So by default a store is captured once the application has synced it, and an
+ * unsynced one at some later time. With --mmap-snapshot, each capture first
+ * calls sync_file_range() on every mapped file, which also captures unsynced
+ * stores but makes every capture wait for the disk.
  */
 static int mmap_snapshot = 0;
 
@@ -1887,11 +1886,11 @@ static void usage(const char *prog)
 		"Flags:\n"
 		"  --no-parent-check  Keep running after the launching process exits.\n"
 		"                     Socket mode otherwise stops once reparented.\n"
-		"  --mmap-snapshot    Capture writable-shared mmap content (e.g. SQLite\n"
-		"                     shm/WAL-index). Each capture flushes mmap'd files\n"
-		"                     with sync_file_range() and pread()s the dirtied\n"
-		"                     ranges. Off by default: mmap stores are NOT\n"
-		"                     captured unless this flag is given.\n"
+		"  --mmap-snapshot    Also capture stores through shared mappings that\n"
+		"                     the application has not synced. Each capture then\n"
+		"                     flushes the mapped files and waits for the disk.\n"
+		"                     Off by default: such a store is captured after\n"
+		"                     msync(), fsync(), or a flush by the kernel.\n"
 		"  --no-lock-order    Send write, truncate, create, and fallocate\n"
 		"                     events after the inode lock is released. Writers\n"
 		"                     that share a file wait less, but concurrent\n"
@@ -2828,16 +2827,6 @@ int main(int argc, char **argv)
 		}
 	}
 
-	// Skip mmap-specific hooks unless snapshotting is enabled.
-	if (!mmap_snapshot) {
-		bpf_program__set_autoload(skel->progs.handle_security_mmap_file,
-					  false);
-		bpf_program__set_autoload(
-			skel->progs.handle_security_file_mprotect, false);
-		bpf_program__set_autoload(
-			skel->progs.handle_folio_start_writeback, false);
-	}
-
 	// Without lock ordering its hooks would only cost time.
 	if (!lock_order) {
 		struct bpf_program *hooks[] = {
@@ -2934,11 +2923,6 @@ int main(int argc, char **argv)
 			"same file are captured, but their order is NOT "
 			"guaranteed.\n");
 	warn_about_preemption();
-	if (!mmap_snapshot)
-		fprintf(stderr,
-			"WARNING: mmap snapshot OFF; content written through "
-			"writable shared mappings (e.g. SQLite shm/WAL-index) "
-			"is NOT captured. Pass --mmap-snapshot to capture it.\n");
 
 	while (!exiting) {
 		struct epoll_event evs[8];

@@ -275,9 +275,12 @@ jobs:
       - name: 🧪 Run fuzz_db.py --db sqlite over multiple seeds
         run: |
           set -e
-          for seed in 1 42 999; do
-            sudo CAPTURE_BACKEND=bpflog \
-              ./xdn-fs/test/fuzz_db.py --db sqlite --seed $seed --num-txns 200
+          # XDN runs bpflog without --mmap-snapshot.
+          for snapshot in 0 1; do
+            for seed in 1 42 999; do
+              sudo CAPTURE_BACKEND=bpflog BPFLOG_MMAP_SNAPSHOT=$snapshot \
+                ./xdn-fs/test/fuzz_db.py --db sqlite --seed $seed --num-txns 200
+            done
           done
       - name: 🪲 Upload failure artifacts
         if: failure()

@@ -461,6 +461,83 @@ def case_mmap_made_writable_later():
     expect(A / "f", b"MPRO" + b"0" * (PAGE - 4))
 
 
+# ---- shared mmap without --mmap-snapshot ----
+
+def map_file(size=2 * PAGE):
+    put(A / "f", b"0" * size)
+    replicate()
+    fd = os.open(A / "f", os.O_RDWR)
+    return fd, mmap.mmap(fd, size)
+
+
+def case_synced_msync():
+    fd, m = map_file()
+    for i in range(3):  # a page is captured again after every sync
+        m[0:4] = b"%04d" % i
+        m[PAGE:PAGE + 4] = b"%04d" % i
+        m.flush()
+        replicate()
+        page = b"%04d" % i + b"0" * (PAGE - 4)
+        expect(C / "f", page + page)
+    m.close()
+    os.close(fd)
+
+
+def case_synced_fsync():
+    fd, m = map_file()
+    for i, sync in enumerate((os.fsync, os.fdatasync)):
+        m[0:4] = b"%04d" % i
+        sync(fd)
+        replicate()
+        expect(C / "f", b"%04d" % i + b"0" * (2 * PAGE - 4))
+    m.close()
+    os.close(fd)
+
+
+def case_synced_plain_write():
+    """A write() to a mapped file is captured without a sync."""
+    fd, m = map_file()
+    os.pwrite(fd, b"WRITE", 100)
+    replicate()
+    expect(C / "f", b"0" * 100 + b"WRITE" + b"0" * (2 * PAGE - 105))
+    m[0:4] = b"MMAP"  # not synced, on the page of the next write
+    os.pwrite(fd, b"AGAIN", 200)
+    replicate()
+    assert (C / "f").read_bytes()[200:205] == b"AGAIN"
+    m.flush()
+    m.close()
+    os.close(fd)
+
+
+def case_synced_inode_reused():
+    """A new file outside the tree gets the inode of a deleted mapped file. Its
+    changes are none of our business."""
+    for deletion in ("unlink", "rename"):
+        fd, m = map_file()
+        m[0:4] = b"MMAP"
+        m.flush()
+        ino = os.fstat(fd).st_ino
+        m.close()
+        os.close(fd)
+        if deletion == "unlink":
+            os.unlink(A / "f")
+        else:
+            put(A / "g", b"new")
+            os.rename(A / "g", A / "f")
+        for i in range(50):
+            path = outside(f"o{deletion}{i}", b"x" * PAGE)
+            if path.stat().st_ino == ino:
+                break
+        else:
+            log("  the inode number was not reused, skipped")
+            continue
+        with open(path, "r+b") as f:
+            f.write(b"y")
+            f.flush()
+            os.fsync(f.fileno())
+        replicate()
+
+
 def mprotect_and_store(m, prot):
     """mprotect a mapping, then store through it."""
     class Buffer(ctypes.Structure):
@@ -492,7 +569,12 @@ def main():
         subprocess.run(["cc", "-O2", "-Wall", "-pthread", "-o", HELPER,
                         str(SCRIPT_DIR / "bpflog_cases_helper.c")], check=True)
         cases = select_cases(globals())
-        return finish(len(cases), run_cases(cases))
+        failed = 0
+        for case in cases:
+            os.environ["BPFLOG_MMAP_SNAPSHOT"] = (
+                "0" if case[0].startswith("synced_") else "1")
+            failed += run_cases([case])
+        return finish(len(cases), failed)
 
 
 if __name__ == "__main__":
