@@ -1,0 +1,25 @@
+name: bpflog end to end
+on:
+  push:
+    branches: ["bpflog-e2e"]
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with: {java-version: "21", distribution: "oracle"}
+      - uses: actions/setup-go@v5
+        with: {go-version-file: xdn-cli/go.mod}
+      - run: |
+          uname -r
+          sudo apt-get update
+          sudo apt-get install -y clang llvm libelf-dev zlib1g-dev pkg-config libfuse3-dev libzstd-dev fuse3 rsync ant
+          sudo modprobe fuse
+          sudo sed -i 's/#user_allow_other/user_allow_other/g' /etc/fuse.conf
+          docker pull -q fadhilkurnia/xdn-bookcatalog-nd
+      - run: ant jar && bash bin/build_xdn_cli.sh && bash bin/build_xdn_fuselog.sh cpp && bash bin/build_xdn_bpflog.sh
+      - run: sudo env "PATH=$PATH" "JAVA_HOME=$JAVA_HOME" PYTHONPATH=eval python3 eval/bpflog_e2e.py
