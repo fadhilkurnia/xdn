@@ -145,6 +145,14 @@ jobs:
         java-version: '21'
         distribution: 'oracle'
 
+    - name: 📦 Let Docker restart as often as its setup needs
+      # The setup action starts Docker several times. On a fast runner this hits
+      # systemd's limit (3 starts per minute), which fails the job.
+      run: |
+        sudo mkdir -p /etc/systemd/system/docker.service.d
+        printf '[Unit]\nStartLimitIntervalSec=0\n' | sudo tee /etc/systemd/system/docker.service.d/no-start-limit.conf
+        sudo systemctl daemon-reload
+
     - name: 📦 Set up Docker
       uses: docker-practice/actions-setup-docker@master
       timeout-minutes: 12
