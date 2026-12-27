@@ -1,63 +1,75 @@
-"""One-off check: a primary-backup service through XDN with a given recorder."""
-import hashlib, json, shutil, sqlite3, subprocess, sys, tempfile, time
+"""One-off: where do requests spend their time with bpflog and fuselog in XDN?"""
+import json, os, random, statistics, subprocess, sys, time
 from pathlib import Path
 import nightly_perf as np
 
-BASE = "/tmp/xdn-perf/"
 NAME, IMAGE = "e2ecatalog", "fadhilkurnia/xdn-bookcatalog-nd"
+REAL = Path.cwd() / "bin/bpflog"
+DISK, SHM = "/tmp/xdn-perf/", "/dev/shm/xdn-perf/"
+# name: recorder, base dir, extra bpflog args, drop --mmap-snapshot, idle bpflogs, bpf stats
+V = {
+    "fuselog": ("FUSELOG", DISK, "", 0, 0, 0),
+    "bpflog": ("BPFLOG", DISK, "", 0, 0, 0),
+    "bpflog-nosnap": ("BPFLOG", DISK, "", 1, 0, 0),
+    "bpflog-nosnap-noopt": ("BPFLOG", DISK, "--no-prune --diff-cache 0", 1, 0, 0),
+    "fuselog+3idle-bpflog": ("FUSELOG", DISK, "", 1, 3, 0),
+    "fuselog-shm": ("FUSELOG", SHM, "", 0, 0, 0),
+    "bpflog-shm": ("BPFLOG", SHM, "", 0, 0, 0),
+    "bpflog-nosnap-stats": ("BPFLOG", DISK, "", 1, 0, 1),
+}
 
-def digests():
-    out = {}
-    for db in sorted(Path(BASE).glob(f"*/mnt/{NAME}/e*/**/*.db")):
-        node = db.relative_to(BASE).parts[0]
-        try:
-            with tempfile.TemporaryDirectory() as t:
-                for s in ("", "-wal"):
-                    if Path(f"{db}{s}").exists():
-                        shutil.copy(f"{db}{s}", f"{t}/c.db{s}")
-                c = sqlite3.connect(f"{t}/c.db")
-                ok = c.execute("pragma integrity_check").fetchone()[0]
-                n, h = 0, hashlib.sha256()
-                for (tab,) in c.execute("select name from sqlite_master where type='table' and name not like 'sqlite_%' order by 1").fetchall():
-                    for row in c.execute(f'select * from "{tab}" order by rowid'):
-                        n += 1; h.update(repr(row).encode())
-                c.close(); out[node] = [n, h.hexdigest()[:12], ok]
-        except Exception as e:
-            out[node] = str(e)
-    return out
+def wrapper(extra, nosnap):
+    drop = 'a=(); for x in "$@"; do [ "$x" = --mmap-snapshot ] || a+=("$x"); done; set -- "${a[@]}"\n' if nosnap else ""
+    p = Path("/usr/local/bin/bpflog"); p.unlink(missing_ok=True)
+    p.write_text(f'#!/bin/bash\n{drop}exec {REAL} {extra} "$@"\n'); p.chmod(0o755)
 
-def one(recorder, kill):
-    np.CONFIG_TEXT_RUN = None
-    text = np.CONFIG_TEXT.replace("RECORDER_TYPE=FUSELOG", f"RECORDER_TYPE={recorder}")
-    text = text.replace(f"XDN_FUSELOG_BASE_DIR={np.FUSELOG_BASE_DIR}", f"XDN_{recorder}_BASE_DIR={BASE}")
+def bpf():
+    try:
+        d = json.loads(subprocess.run(["bpftool", "prog", "show", "-j"], capture_output=True, text=True).stdout)
+        return {p["name"]: 0 for p in []}, {(p["id"], p.get("name")): (p.get("run_time_ns", 0), p.get("run_cnt", 0)) for p in d}
+    except Exception as e:
+        return {}, {}
+
+def one(v):
+    rec, base, extra, nosnap, idle, stats = V[v]
+    wrapper(extra, nosnap)
+    text = np.CONFIG_TEXT.replace("RECORDER_TYPE=FUSELOG", f"RECORDER_TYPE={rec}")
+    text = text.replace(f"XDN_FUSELOG_BASE_DIR={np.FUSELOG_BASE_DIR}", f"XDN_{rec}_BASE_DIR={base}")
     saved, np.CONFIG_TEXT = np.CONFIG_TEXT, text
     c = np.Cluster(Path.cwd()); np.CONFIG_TEXT = saved
-    r = {"recorder": recorder}
-    subprocess.run("rm -rf /tmp/xdn-perf", shell=True)
-    c.clean()
+    subprocess.run("rm -rf /tmp/xdn-perf /dev/shm/xdn-perf", shell=True); c.clean()
+    r, procs = {"v": v}, []
     try:
-        c.start(np.PB_CAPACITY_JVM_ARGS)
+        c.start(np.PB_CAPACITY_JVM_ARGS + np.INSTRUMENTATION_JVM_ARGS)
         c.launch(NAME, IMAGE, False)
-        time.sleep(25)
-        lat, _, err = np.run_sequential(NAME, 15)
-        r["low"] = np.sequential_stats(lat, err)
+        for i in range(idle):
+            d = f"/tmp/idle{i}"; os.makedirs(d, exist_ok=True)
+            procs.append(subprocess.Popen([REAL, "--socket", f"/tmp/idle{i}.sock", d], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        time.sleep(20)
+        np.run_sequential(NAME, 3)
+        Path(np.PBM_SAMPLES_LOG).unlink(missing_ok=True)
+        if stats: subprocess.run(["sysctl", "-qw", "kernel.bpf_stats_enabled=1"])
+        b0 = bpf()[1]
+        lat, heads, err = np.run_sequential(NAME, 8, collect_headers=True)
+        if stats:
+            b1 = bpf()[1]; subprocess.run(["sysctl", "-qw", "kernel.bpf_stats_enabled=0"])
+            agg = {}
+            for k, (t, n) in b1.items():
+                t0, n0 = b0.get(k, (0, 0)); a = agg.setdefault(k[1], [0, 0]); a[0] += t - t0; a[1] += n - n0
+            tot = sum(a[0] for a in agg.values()) / 1000 / max(1, len(lat))
+            r["bpf_us_per_req_all3"] = round(tot, 1)
+            r["bpf_top"] = {k: [round(t / 1000 / len(lat), 1), round(n / len(lat), 1)] for k, (t, n) in sorted(agg.items(), key=lambda x: -x[1][0])[:12]}
+        r["p50"] = np.sequential_stats(lat, err)["p50_ms"]; r["err"] = err
+        r["head"] = np.stage_medians(heads); r["pbm"] = np.parse_pbm_samples(np.PBM_SAMPLES_LOG)
         for rate in (300, 1000):
-            s = np.LoadGen(Path.cwd()).run(NAME, rate, 15)
-            r[f"rate{rate}"] = {k: s.get(k) for k in ("actual_throughput_rps", "average_latency_ms", "median_latency_ms", "p99_latency_ms")}
-        for _ in range(12):
-            time.sleep(5); r["replicas"] = digests()
-            if len(r["replicas"]) == 3 and len({json.dumps(v) for v in r["replicas"].values()}) == 1: break
-        r["same"] = len(r["replicas"]) == 3 and len({json.dumps(v) for v in r["replicas"].values()}) == 1
-        if kill:
-            r["killed"] = subprocess.run(["pgrep", "-xc", "bpflog"], capture_output=True, text=True).stdout.strip()
-            subprocess.run(["pkill", "-9", "-x", "bpflog"]); time.sleep(1)
-            lat, _, err = np.run_sequential(NAME, 5)
-            r["after_kill"] = {"answered": len(lat), "errors": err}; time.sleep(3)
-            r["after_kill_replicas"] = digests()
+            s = np.LoadGen(Path.cwd()).run(NAME, rate, 8)
+            r[f"r{rate}"] = [round(s.get(k) or 0, 1) for k in ("actual_throughput_rps", "median_latency_ms")]
     except Exception as e:
-        r["error"] = repr(e)
-    r["log"] = c.log_tail()[-6000:] if r.get("error") or not r.get("same") else ""
+        r["error"] = repr(e)[:300]
+    for p in procs: p.terminate(); p.wait()
     c.clean(); return r
 
-for i, (rec, kill) in enumerate([("FUSELOG", False), ("BPFLOG", False), ("BPFLOG", True), ("FUSELOG", False)]):
-    r = one(rec, kill); log = r.pop("log"); print("RESULT", json.dumps(r), flush=True); print(log, flush=True)
+print("cpus", os.cpu_count(), os.uname().release, flush=True)
+for i in range(2):
+    names = list(V); random.shuffle(names)
+    for v in names: print("RESULT", json.dumps(one(v)), flush=True)
