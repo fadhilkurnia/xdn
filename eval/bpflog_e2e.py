@@ -10,13 +10,10 @@ DISK, SHM = "/tmp/xdn-perf/", "/dev/shm/xdn-perf/"
 V = {
     # recorder, base dir, extra args, drop --mmap-snapshot, idle bpflogs, bpf stats, kill backups' bpflog, paxos log dir
     "fuselog": ("FUSELOG", DISK, "", 0, 0, 0, 0, "/tmp/gigapaxos"),
+    "fuselog-uncompressed": ("FUSELOG", DISK, "raw", 0, 0, 0, 0, "/tmp/gigapaxos"),
     "bpflog": ("BPFLOG", DISK, "", 0, 0, 0, 0, "/tmp/gigapaxos"),
-    "bpflog-nosnap": ("BPFLOG", DISK, "", 1, 0, 0, 0, "/tmp/gigapaxos"),
-    "bpflog-nosnap-primaryonly": ("BPFLOG", DISK, "", 1, 0, 0, 1, "/tmp/gigapaxos"),
-    "fuselog-paxosshm": ("FUSELOG", DISK, "", 0, 0, 0, 0, "/dev/shm/gigapaxos"),
-    "bpflog-nosnap-paxosshm": ("BPFLOG", DISK, "", 1, 0, 0, 0, "/dev/shm/gigapaxos"),
-    "bpflog-nosnap-primaryonly-shm": ("BPFLOG", SHM, "", 1, 0, 0, 1, "/tmp/gigapaxos"),
-    "fuselog-shm": ("FUSELOG", SHM, "", 0, 0, 0, 0, "/tmp/gigapaxos"),
+    "bpflog-compress": ("BPFLOG", DISK, "--compress", 0, 0, 0, 0, "/tmp/gigapaxos"),
+    "bpflog-nosnap-compress": ("BPFLOG", DISK, "--compress", 1, 0, 0, 0, "/tmp/gigapaxos"),
 }
 
 def wrapper(extra, nosnap):
@@ -54,7 +51,9 @@ def procs_info():
 
 def one(v):
     rec, base, extra, nosnap, idle, stats, killb, gpdir = V[v]
-    wrapper(extra, nosnap)
+    wrapper(extra if rec == "BPFLOG" else "", nosnap)
+    p = Path("/usr/local/bin/fuselog"); p.unlink(missing_ok=True)
+    p.write_text(f'#!/bin/bash\n{"export FUSELOG_COMPRESSION=false" if extra == "raw" else ""}\nexec {Path.cwd()}/bin/fuselog "$@"\n'); p.chmod(0o755)
     text = np.CONFIG_TEXT.replace("RECORDER_TYPE=FUSELOG", f"RECORDER_TYPE={rec}")
     text = text.replace(f"XDN_FUSELOG_BASE_DIR={np.FUSELOG_BASE_DIR}", f"XDN_{rec}_BASE_DIR={base}")
     text = text.replace("GIGAPAXOS_DATA_DIR=/tmp/gigapaxos", f"GIGAPAXOS_DATA_DIR={gpdir}")
@@ -103,6 +102,6 @@ def one(v):
     c.clean(); return r
 
 print("cpus", os.cpu_count(), os.uname().release, flush=True)
-for i in range(2):
+for i in range(4):
     names = list(V); random.shuffle(names)
     for v in names: print("RESULT", json.dumps(one(v)), flush=True)
