@@ -168,11 +168,18 @@ def main():
             f"{fail_count} failed, {skip_count} skipped")
         log(f">> committed rows: {len(committed)}")
 
+        if ok_count == 0:
+            log("error: no transaction committed, so there is nothing to check")
+            return 1
+
         log(">> SIGKILL primary")
         primary.kill()
         primary = None
 
-        subprocess.run(["sync"], check=True)
+        # Without --mmap-snapshot, bpflog has to work with what the database
+        # synced itself, because XDN does not call sync either.
+        if os.environ.get("BPFLOG_MMAP_SNAPSHOT") != "0":
+            subprocess.run(["sync"], check=True)
         payload_bytes = harvest_statediff()
         with open(STATEDIFF_FILE, "wb") as f:
             f.write(payload_bytes)

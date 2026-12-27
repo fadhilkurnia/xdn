@@ -54,7 +54,8 @@ class PostgresAdapter:
         for _ in range(180):
             ready = subprocess.run(
                 ["sudo", "docker", "exec", self.container,
-                 "pg_isready", "-U", "postgres"],
+                 # The temporary server that initdb runs has no TCP port.
+                 "pg_isready", "-h", "127.0.0.1", "-U", "postgres"],
                 capture_output=True,
             )
             if ready.returncode == 0:
