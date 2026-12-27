@@ -96,19 +96,19 @@ def build_pattern(read_write_ratio: float):
 
 
 def mount_fuselog(live_dir: Path, sock_path: Path, fuselog_bin: str, log_fh,
-                   disable_coalescing: bool = False, disable_prune: bool = False,
+                   disable_diffing: bool = False, disable_prune: bool = False,
                    trace_file: Path = None):
     live_dir.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     env["FUSELOG_SOCKET_FILE"] = str(sock_path)
-    if disable_coalescing:
-        env["WRITE_COALESCING"] = "false"
+    if disable_diffing:
+        env["WRITE_DIFFING"] = "false"
     if disable_prune:
         env["FUSELOG_PRUNE"] = "false"
     if trace_file:
         env["FUSELOG_TRACE_FILE"] = str(trace_file)
     log(log_fh, f"mounting fuselog on {live_dir} (socket={sock_path}) "
-                f"coalescing={'off' if disable_coalescing else 'on'} "
+                f"diffing={'off' if disable_diffing else 'on'} "
                 f"prune={'off' if disable_prune else 'on'} "
                 f"trace={trace_file if trace_file else '(disabled)'}")
     subprocess.Popen(
@@ -253,13 +253,13 @@ def main():
     ap.add_argument("--endpoints-config", type=Path, default=SCRIPT_DIR / "bench_endpoints.yaml")
     ap.add_argument("--fuselog-bin", default="fuselog")
     ap.add_argument("--health-timeout", type=int, default=120)
-    ap.add_argument("--disable-coalescing", action="store_true",
-                     help="Set WRITE_COALESCING=false for the fuselog process "
+    ap.add_argument("--disable-diffing", action="store_true",
+                     help="Set WRITE_DIFFING=false for the fuselog process "
                           "(fuselogv2.cpp reads this via getenv_bool at startup, "
                           "default true -- no rebuild needed to toggle it)")
     ap.add_argument("--disable-prune", action="store_true",
                      help="Set FUSELOG_PRUNE=false for the fuselog process "
-                          "(same mechanism as --disable-coalescing, default true)")
+                          "(same mechanism as --disable-diffing, default true)")
     args = ap.parse_args()
     args.out_dir = args.out_dir.resolve()
 
@@ -275,7 +275,7 @@ def main():
     log_fh = open(results_dir / "run.log", "w")
     log(log_fh, f"app={args.app} mode={args.mode} capture_strategy={args.capture_strategy} "
                 f"requests={args.requests} ratio={args.read_write_ratio} out_dir={args.out_dir} "
-                f"disable_coalescing={args.disable_coalescing} "
+                f"disable_diffing={args.disable_diffing} "
                 f"disable_prune={args.disable_prune}")
 
     sock_path = args.out_dir / "fuselog.sock"
@@ -299,7 +299,7 @@ def main():
         # Step 1: mount fuselog BEFORE compose up, always.
         if args.mode == "fuselog":
             mount_fuselog(live_dir, sock_path, args.fuselog_bin, log_fh,
-                          disable_coalescing=args.disable_coalescing,
+                          disable_diffing=args.disable_diffing,
                           disable_prune=args.disable_prune,
                           trace_file=trace_file)
             fs_sock = bc.connect_fuselog_socket(sock_path)

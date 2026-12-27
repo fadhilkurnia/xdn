@@ -70,7 +70,7 @@ DEFAULT_REMOTE_HOST = "10.10.1.4"
 DEFAULT_REMOTE_DIR = "~/xdn-sdcap-asymptotic"
 
 # Per-action overhead in fuselog wire format
-COALESCE_ACTION_OVERHEAD = 25
+ACTION_OVERHEAD = 25
 
 
 # ---------------------------------------------------------------------------

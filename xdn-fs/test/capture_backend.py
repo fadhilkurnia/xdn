@@ -160,7 +160,7 @@ class FuselogBackend(CaptureBackend):
         env = os.environ.copy()
         env["FUSELOG_SOCKET_FILE"] = str(socket_path)
         env["FUSELOG_CAPTURE"] = "true"
-        env["WRITE_COALESCING"] = "true"
+        env["WRITE_DIFFING"] = "true"
         env["FUSELOG_PRUNE"] = "true"
         env["FUSELOG_COMPRESSION"] = "false"
         # FUSELOG_DISABLE_SIMD is honoured by compute_diff_dispatch; propagate.

@@ -22,7 +22,7 @@
 //   1 (type) + 8 (fid) + 8 (count) + 8 (offset) = 25 bytes.
 // When merging adjacent chunks, bridging a small gap of unchanged bytes is
 // cheaper than emitting a second action whose header would cost this much.
-static const uint32_t COALESCE_ACTION_OVERHEAD = 25;
+static const uint32_t ACTION_OVERHEAD = 25;
 
 // Bump-allocator arena: one big heap allocation that backs many chunks.
 // Per compute_diff call we allocate one arena (sized at 2 × write_size for

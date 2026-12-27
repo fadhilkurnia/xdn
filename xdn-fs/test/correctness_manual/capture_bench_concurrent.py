@@ -217,13 +217,13 @@ def main():
                     default=SCRIPT_DIR / "bench_endpoints.yaml")
     ap.add_argument("--fuselog-bin", default="fuselog")
     ap.add_argument("--health-timeout", type=int, default=120)
-    ap.add_argument("--disable-coalescing", action="store_true",
-                     help="Set WRITE_COALESCING=false for the fuselog process "
+    ap.add_argument("--disable-diffing", action="store_true",
+                     help="Set WRITE_DIFFING=false for the fuselog process "
                           "(fuselogv2.cpp reads this via getenv_bool at startup, "
                           "default true -- no rebuild needed to toggle it)")
     ap.add_argument("--disable-prune", action="store_true",
                      help="Set FUSELOG_PRUNE=false for the fuselog process "
-                          "(same mechanism as --disable-coalescing, default true)")
+                          "(same mechanism as --disable-diffing, default true)")
     args = ap.parse_args()
     args.out_dir = args.out_dir.resolve()
 
@@ -242,7 +242,7 @@ def main():
                      f"concurrency={args.concurrency} rounds={args.rounds} "
                      f"total_writes={args.concurrency * args.rounds} "
                      f"out_dir={args.out_dir} "
-                     f"disable_coalescing={args.disable_coalescing} "
+                     f"disable_diffing={args.disable_diffing} "
                      f"disable_prune={args.disable_prune}")
 
     sock_path = args.out_dir / "fuselog.sock"
@@ -264,7 +264,7 @@ def main():
     try:
         if args.mode == "fuselog":
             seq.mount_fuselog(live_dir, sock_path, args.fuselog_bin, log_fh,
-                              disable_coalescing=args.disable_coalescing,
+                              disable_diffing=args.disable_diffing,
                               disable_prune=args.disable_prune,
                               trace_file=trace_file)
             fs_sock = bc.connect_fuselog_socket(sock_path)
