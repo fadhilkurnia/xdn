@@ -242,8 +242,6 @@ public class BpflogStateDiffRecorder extends AbstractStateDiffRecorder {
       ProcessBuilder processBuilder =
           new ProcessBuilder(
               BPFLOG_BIN_PATH,
-              // Without this flag, stores through a shared writable mmap are not captured.
-              "--mmap-snapshot",
               // State diffs often hold whole database pages, which compress well.
               "--compress",
               "--socket",

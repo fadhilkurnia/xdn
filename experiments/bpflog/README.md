@@ -73,9 +73,15 @@ about 200 bytes (`journal_mode` as given, 200 transactions):
 Creation, content, size, mode, and owner of regular files; directories; symbolic
 links; hard links; renames; and deletions. Content written with `write(2)` and
 its variants and with Linux AIO is recorded as it is written. For io_uring,
-`copy_file_range(2)`, reflinks, `splice(2)`, `sendfile(2)`, and shared mappings
-(with `--mmap-snapshot`), the capturer records which range changed and reads the
-bytes from the file at the end of the capture.
+`copy_file_range(2)`, reflinks, `splice(2)`, `sendfile(2)`, and shared mappings,
+the capturer records which range changed and reads the bytes from the file at the
+end of the capture.
+
+A store through a shared mapping is captured once it is synced with `msync(2)` or
+`fsync(2)`. A store that the application never synced is captured only after the
+kernel has flushed it, so a capture can miss it. A plain `write(2)` to a mapped
+file needs no sync. `--mmap-snapshot` also captures unsynced stores, but then
+every capture flushes the mapped files and waits for the disk.
 
 The capture fails, instead of leaving something out, for:
 
@@ -96,7 +102,7 @@ Not captured, and not reported:
 - extended attributes, ACLs, and timestamps,
 - sockets, FIFOs, and device files,
 - a change made through a hard link outside the tree,
-- stores through a shared mapping without `--mmap-snapshot`; the capturer prints a
-  warning when it starts,
+- stores through a shared mapping that are not synced yet (see above), or that are
+  on a filesystem without writeback, such as tmpfs,
 - io_uring, `splice`, `sendfile`, and `copy_file_range` on filesystems other than
   ext4, XFS, and F2FS.

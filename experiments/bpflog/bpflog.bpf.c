@@ -192,9 +192,9 @@ struct {
 /*
  * Inodes of regular files under the tree that hold a writable shared mapping.
  * The mmap hook adds them, and the writeback hook checks membership to decide
- * whether a flushed folio belongs to a file we must snapshot. This is the file-
+ * whether a flushed folio belongs to a file we must read back. This is the file-
  * level analogue of tracked_dirs and the in-kernel half of "which files can be
- * written invisibly via mmap".
+ * written invisibly via mmap". Deleting the last name of a file removes it.
  */
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
@@ -521,6 +521,12 @@ static __always_inline int inode_unlinked(struct inode *inode)
 	if (!inode)
 		return 0;
 	return BPF_CORE_READ(inode, i_nlink) == 0;
+}
+
+// The kernel can give the inode number of a deleted file to any new file.
+static __always_inline void forget_mapping(const struct bpflog_inode_key *key)
+{
+	bpf_map_delete_elem(&mmap_files, key);
 }
 
 static __always_inline int write_target_unlinked(struct file *file)
@@ -2456,8 +2462,10 @@ int BPF_PROG(handle_vfs_unlink_ret, struct mnt_idmap *idmap, struct inode *dir,
 	// The caller of vfs_unlink() keeps the inode alive until it returns.
 	p = bpf_map_lookup_elem(&pending_unlink, &key);
 	if (p && ret >= 0 &&
-	    inode_unlinked((struct inode *)p->target_ptr))
+	    inode_unlinked((struct inode *)p->target_ptr)) {
 		p->flags |= SD_VFS_EVENT_F_LAST_LINK;
+		forget_mapping(&p->object);
+	}
 	return emit_pending_event(&pending_unlink, ret);
 }
 
@@ -2601,8 +2609,10 @@ static __always_inline int rename_done(int ret)
 				count_error(SD_VFS_ERROR_INTERNAL, 1);
 		}
 	}
-	if (p->target_ptr && inode_unlinked((struct inode *)p->target_ptr))
+	if (p->target_ptr && inode_unlinked((struct inode *)p->target_ptr)) {
 		p->flags |= SD_VFS_EVENT_F_LAST_LINK;
+		forget_mapping(&p->new_object);
+	}
 	return emit_pending_event(&pending_rename, ret);
 }
 
@@ -2801,9 +2811,10 @@ static __always_inline unsigned long long folio_size_bytes(struct folio *folio)
  * buffered writes). Every dirty page-cache folio transitions through here on its
  * way to the block layer. We emit only a {inode, offset, length} notice -- never
  * the bytes -- and let userspace pread() the page cache, which already holds the
- * mmap-written content. Scope is mmap_files membership (by inode), NOT pid,
- * because userspace forces the flush via sync_file_range(). This runs in the
- * capturer's own context and a pid filter would drop exactly these events.
+ * mmap-written content. An msync() or fsync() by the application gets here before
+ * it returns, so what it synced is in the next capture. Scope is mmap_files
+ * membership (by inode), NOT pid, because a kernel thread or, with
+ * --mmap-snapshot, the capturer itself can also do the flush.
  */
 SEC("fentry/__folio_start_writeback")
 int BPF_PROG(handle_folio_start_writeback, struct folio *folio, bool keep_write)

@@ -6,8 +6,11 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.nio.MappedByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
 import java.util.Random;
 import org.junit.jupiter.api.AfterEach;
@@ -83,6 +86,22 @@ public class BpflogStateDiffRecorderTest {
     byte[] diff = primary.captureStateDiff(SERVICE, 0);
     assertTrue(diff.length > 0 && diff.length < page.length / 10, "size " + diff.length);
     backup.applyStateDiff(SERVICE, 0, diff);
+    assertArrayEquals(page, Files.readAllBytes(backupDir.resolve("f")));
+  }
+
+  @Test
+  public void testSyncedMappedFileReachesTheBackup() throws Exception {
+    byte[] page = randomBytes(4096);
+    Files.write(primaryDir.resolve("f"), new byte[4096]);
+    replicate();
+    try (FileChannel file =
+        FileChannel.open(
+            primaryDir.resolve("f"), StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+      MappedByteBuffer mapped = file.map(FileChannel.MapMode.READ_WRITE, 0, page.length);
+      mapped.put(page);
+      mapped.force();
+      replicate();
+    }
     assertArrayEquals(page, Files.readAllBytes(backupDir.resolve("f")));
   }
 

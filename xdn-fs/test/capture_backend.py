@@ -247,10 +247,9 @@ class BpflogBackend(CaptureBackend):
         del allow_other
 
         cmd = [str(self.capture_bin)]
-        # mmap stores are invisible without this, which matters for anything
-        # that maps its files -- SQLite's shm/WAL-index above all. Off by
-        # default in the binary; on by default here because the L5 database
-        # harnesses need it and it costs nothing for workloads that never mmap.
+        # Off by default in the binary, which then captures only synced mmap
+        # stores. On by default here, because the harnesses compare the trees
+        # after stores that nobody synced, such as those to SQLite's shm file.
         if os.environ.get("BPFLOG_MMAP_SNAPSHOT", "1") not in ("0", "false", ""):
             cmd.append("--mmap-snapshot")
         # On by default in the binary. BPFLOG_LOCK_ORDER=0 tests the path that
