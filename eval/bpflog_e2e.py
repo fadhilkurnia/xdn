@@ -8,11 +8,14 @@ REAL = Path.cwd() / "bin/bpflog"
 DISK, SHM = "/tmp/xdn-perf/", "/dev/shm/xdn-perf/"
 # name: recorder, base dir, extra bpflog args, drop --mmap-snapshot, idle bpflogs, bpf stats
 V = {
-    # recorder, base dir, extra args, drop --mmap-snapshot, idle bpflogs, bpf stats, kill backups' bpflog, paxos log dir
+    # recorder, extra JVM flag
     "unreplicated": None,
-    "fuselog": ("FUSELOG", DISK, "", 0, 0, 0, 0, "/tmp/gigapaxos"),
-    "bpflog-diskwait": ("BPFLOG", DISK, "--mmap-snapshot", 0, 0, 0, 0, "/tmp/gigapaxos"),
-    "bpflog-new": ("BPFLOG", DISK, "", 0, 0, 0, 0, "/tmp/gigapaxos"),
+    "rsync": ("RSYNC", ""),
+    "fuselog": ("FUSELOG", ""),
+    "fusenode": ("FUSENODE", ""),
+    "fusenode-nowb": ("FUSENODE", "-DFUSELOG_WRITEBACK_CACHE=false"),
+    "fuserust": ("FUSERUST", ""),
+    "bpflog": ("BPFLOG", ""),
 }
 RATES = (300, 1000, 1500)
 
@@ -51,8 +54,8 @@ def procs_info():
 
 def digests():
     out = {}
-    for db in sorted(Path(DISK).glob(f"*/mnt/{NAME}/e*/**/*.db")):
-        node = db.relative_to(DISK).parts[0]
+    for db in sorted(list(Path(DISK).glob(f"*/mnt/{NAME}/e*/**/*.db")) + list(Path("/tmp/xdn/state").glob(f"*/*/mnt/{NAME}/e*/**/*.db"))):
+        node = str(db).split("/mnt/")[0].split("/")[-1]
         try:
             with tempfile.TemporaryDirectory() as t:
                 for s in ("", "-wal"):
@@ -95,19 +98,17 @@ def load(r):
 
 def one(v):
     if v == "unreplicated": return unreplicated()
-    rec, base, extra, nosnap, idle, stats, killb, gpdir = V[v]
-    wrapper(extra if rec == "BPFLOG" else "", nosnap)
-    p = Path("/usr/local/bin/fuselog"); p.unlink(missing_ok=True)
-    p.write_text(f'#!/bin/bash\n{"export FUSELOG_COMPRESSION=false" if extra == "raw" else ""}\nexec {Path.cwd()}/bin/fuselog "$@"\n'); p.chmod(0o755)
+    rec, jvm = V[v]; idle = killb = stats = 0
+    for b in "fuselog fuselog-apply fusenode fuserust fuserust-apply bpflog bpflog-apply".split():
+        p = Path("/usr/local/bin") / b; p.unlink(missing_ok=True); p.symlink_to(Path.cwd() / "bin" / b)
     text = np.CONFIG_TEXT.replace("RECORDER_TYPE=FUSELOG", f"RECORDER_TYPE={rec}")
-    text = text.replace(f"XDN_FUSELOG_BASE_DIR={np.FUSELOG_BASE_DIR}", f"XDN_{rec}_BASE_DIR={base}")
-    text = text.replace("GIGAPAXOS_DATA_DIR=/tmp/gigapaxos", f"GIGAPAXOS_DATA_DIR={gpdir}")
+    text = text.replace(f"XDN_FUSELOG_BASE_DIR={np.FUSELOG_BASE_DIR}", f"XDN_{'BPFLOG' if rec == 'BPFLOG' else 'FUSELOG'}_BASE_DIR={DISK}")
     saved, np.CONFIG_TEXT = np.CONFIG_TEXT, text
     c = np.Cluster(Path.cwd()); np.CONFIG_TEXT = saved
     subprocess.run("rm -rf /tmp/xdn-perf /dev/shm/xdn-perf /dev/shm/gigapaxos", shell=True); c.clean()
     r, procs = {"v": v}, []
     try:
-        c.start(np.PB_CAPACITY_JVM_ARGS)
+        c.start(np.PB_CAPACITY_JVM_ARGS + ([jvm] if jvm else []))
         c.launch(NAME, IMAGE, False)
         for i in range(idle):
             d = f"/tmp/idle{i}"; os.makedirs(d, exist_ok=True)
@@ -131,11 +132,11 @@ def one(v):
             time.sleep(10)
         r["final"] = d
     except Exception as e:
-        r["error"] = repr(e)[:300]
+        r["error"] = repr(e)[:300]; print(c.log_tail()[-3000:])
     for p in procs: p.terminate(); p.wait()
-    c.clean(); return r
+    subprocess.run("for b in fuselog fusenode fuserust bpflog; do pkill -9 -x $b; done; grep -E 'fuselog|fusenode|fuserust' /proc/mounts | cut -d' ' -f2 | xargs -r -n1 umount -l", shell=True); c.clean(); return r
 
 print("cpus", os.cpu_count(), os.uname().release, flush=True)
-for i in range(2):
+for i in range(1):
     names = list(V); random.shuffle(names)
     for v in names: print("RESULT", json.dumps(one(v)), flush=True)
