@@ -1,7 +1,10 @@
 #!/bin/bash
 # Runs on the driver node: builds xdn main (jar, CLI, all recorders) in /local/xdn.
 set -ex
-sudo mkdir -p /local; sudo chown "$USER" /local
+sudo mkdir -p /local /tmp/local
+# the system partition can be small, so keep the build and results on the big disk
+mountpoint -q /local || sudo mount --bind /tmp/local /local
+sudo chown "$USER" /local
 if ! command -v go; then curl -fsSL https://go.dev/dl/go1.23.4.linux-amd64.tar.gz | sudo tar -C /usr/local -xz; sudo ln -sf /usr/local/go/bin/go /usr/local/bin/go; fi
 command -v cargo || { curl -fsSL https://sh.rustup.rs | sh -s -- -y -q; }
 . "$HOME/.cargo/env" 2>/dev/null || true
