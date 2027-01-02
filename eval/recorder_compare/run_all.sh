@@ -9,7 +9,7 @@ for i in 1 2 3 4 5; do h=10.10.1.$i
   ssh $h 'bash node_setup.sh > node_setup.log 2>&1; tail -4 node_setup.log' > ~/setup-$i.txt 2>&1 & pids+=($!)
 done
 wait "${pids[@]}"; tail -n 5 ~/setup-*.txt
-[ "$(cat ~/setup-*.txt | grep -c NODE_READY)" = 5 ] || { echo "RUN_ALL_FAILED setup"; exit 1; }
+[ "$(cat ~/setup-*.txt | grep -cx NODE_READY)" = 5 ] || { echo "RUN_ALL_FAILED setup"; exit 1; }
 bash build.sh > ~/build.log 2>&1; tail -15 ~/build.log
 grep -q "^BUILD_DONE" ~/build.log || { echo "RUN_ALL_FAILED build"; exit 1; }
 python3 compare.py --rounds 1 --rates 300 --secs 10 > ~/smoke.log 2>&1

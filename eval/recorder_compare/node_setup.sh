@@ -19,9 +19,9 @@ if ! mountpoint -q /tmp; then
   done
   # single-disk nodes: use the unallocated rest of the system disk (CloudLab's own tool)
   if ! mountpoint -q /tmp && [ -x /usr/local/etc/emulab/mkextrafs.pl ]; then
-    sudo /usr/local/etc/emulab/mkextrafs.pl /tmp && sudo chmod 1777 /tmp || true
+    sudo /usr/local/etc/emulab/mkextrafs.pl -f /tmp && sudo chmod 1777 /tmp || true
   fi
 fi
 sudo docker pull -q fadhilkurnia/xdn-bookcatalog-nd
 sudo apt-get remove -y -q unattended-upgrades || true
-java -version; docker --version; uname -r; df /tmp | tail -1; ls /sys/kernel/btf/vmlinux; [ "$(df --output=avail -BG /tmp | tail -1 | tr -dc 0-9)" -ge 40 ]; echo NODE_READY
+java -version; docker --version; uname -r; df /tmp | tail -1; ls /sys/kernel/btf/vmlinux; [ "$(df --output=avail -BG /tmp | tail -1 | tr -dc 0-9)" -ge 100 ]; echo NODE_READY
